@@ -1,0 +1,14 @@
+{
+  "name": "noir-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Noir Client web service: account linking, cosmetics store, and server hosting panel.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test test/*.test.ts"
+  }
+}

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#06070a" />
+    <meta
+      name="description"
+      content="Noir Client: a Rust launcher, tuned Fabric client, cosmetics store, and server hosting panel for Minecraft Java 1.21.4."
+    />
+    <title>Noir Client — Fast by design. Dark by nature.</title>
+    <link rel="icon" type="image/svg+xml" href="/mark.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header" id="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="#top" aria-label="Noir Client home">
+          <img src="/mark.svg" alt="" width="32" height="32" />
+          <span class="brand-word">NOIR<span>.</span></span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="#store">Cosmetics</a>
+          <a href="#servers">Servers</a>
+          <a href="#account">Account</a>
+        </nav>
+        <div class="nav-actions" id="nav-actions">
+          <a class="btn btn-small btn-ghost" href="#account">Sign in</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="container hero" id="top">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="signal" aria-hidden="true"></span> Minecraft Java 1.21.4 · Fabric</p>
+          <h1>Fast by design.<br /><span class="grad">Dark by nature.</span></h1>
+          <p class="lede">
+            A Rust launcher. A tuned Fabric client. One home for cosmetics and servers. Noir keeps the setup
+            out of your way and the frames in front of you.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#store">Browse the collection</a>
+            <a class="btn btn-ghost" href="#account">Open your dashboard</a>
+          </div>
+          <dl class="hero-stats">
+            <div><dt>FPS mods bundled</dt><dd>8 + Noir</dd></div>
+            <div><dt>Launcher</dt><dd>Rust</dd></div>
+            <div><dt>Game target</dt><dd>1.21.4</dd></div>
+            <div><dt>Cosmetics</dt><dd>4 drops</dd></div>
+          </dl>
+        </div>
+
+        <div class="hero-panel">
+          <div class="terminal-card" aria-label="Quick start commands">
+            <div class="terminal-bar" aria-hidden="true">
+              <i></i><i></i><i></i>
+              <span class="terminal-title">noir — quick start</span>
+            </div>
+            <pre><span class="term-line"><span class="prompt">$</span> cd launcher &amp;&amp; cargo build --release</span><span class="term-line"><span class="prompt">$</span> ./target/release/noir play</span><span class="term-line"><span class="prompt">$</span> ./target/release/noir login</span><span class="term-line"><span class="prompt">$</span> ./target/release/noir cosmetics</span><span class="term-line term-comment"># press K in game to cycle FPS presets</span><span class="term-line term-ok">✓ Sodium · Lithium · FerriteCore · Krypton</span><span class="term-line term-ok">✓ Entity Culling · ImmediatelyFast · More Culling</span><span class="term-line term-ok">✓ BadOptimizations · Fabric API · Cloth Config</span><span class="term-line term-ok">✓ Noir Client · presets · HUD · cosmetics</span></pre>
+          </div>
+          <div class="preset-float" aria-hidden="true">
+            <span class="preset-icon" id="preset-icon"></span>
+            <span>
+              <small>FPS preset</small>
+              <strong>Max FPS · 260 cap</strong>
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="store">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <p class="kicker">01 — Cosmetics store</p>
+              <h2>Own the look.</h2>
+            </div>
+            <p class="section-copy">
+              Halos, crowns, wings, and auras that show on your player. No capes. No stat boosts. No pay to win.
+              Just a sharper entrance.
+            </p>
+          </div>
+          <div class="product-grid" id="store-grid" aria-live="polite" aria-busy="true"></div>
+          <p class="fineprint">
+            V1 note: cosmetic effects show on your player on your screen. Other players do not see them yet.
+            Checkout runs in demo mode until Stripe keys are set; demo orders take no money. Capes are left out
+            on purpose to follow the Minecraft Usage Guidelines.
+          </p>
+        </div>
+      </section>
+
+      <section class="section" id="servers">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <p class="kicker">02 — Server hosting</p>
+              <h2>Your world. One panel.</h2>
+            </div>
+            <p class="section-copy">
+              Create a Minecraft 1.21.4 Java server on your Noir host, copy the address, and join from the
+              launcher. Start and stop it whenever you like.
+            </p>
+          </div>
+          <div id="servers-area" aria-live="polite">
+            <div class="locked-panel">
+              <span class="lock-badge" aria-hidden="true">◇</span>
+              <h3>Sign in to host a server</h3>
+              <p>Loading your servers…</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="account">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <p class="kicker">03 — Account</p>
+              <h2>Link. Equip. Play.</h2>
+            </div>
+            <p class="section-copy">
+              One account connects the launcher, your cosmetic collection, and your hosted worlds. No launcher
+              password is stored in the game.
+            </p>
+          </div>
+          <div id="account-area" aria-live="polite">
+            <div class="panel panel-pad">
+              <p class="panel-desc">Loading your account…</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <p>
+          <span class="footer-brand"><img src="/mark.svg" alt="" width="20" height="20" /> NOIR CLIENT</span><br />
+          Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft. Minecraft
+          is a trademark of Mojang Synergies AB.
+        </p>
+        <p>
+          Built with Rust, Java, and TypeScript.<br />
+          Source: <a href="https://github.com/Frosty-Gems/Noir-Client" target="_blank" rel="noopener noreferrer" style="color: var(--gold-bright)">Frosty-Gems/Noir-Client</a>
+        </p>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <noscript>
+      <div class="container" style="padding: 24px 0">
+        <div class="panel panel-pad">Noir needs JavaScript for the store and server panel.</div>
+      </div>
+    </noscript>
+  </body>
+</html>

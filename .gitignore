@@ -1,0 +1,25 @@
+# Local preview artifacts and logs
+.preview/
+*.log
+
+# Environment files
+.env
+.env.*
+
+# API runtime data
+api/data/
+api/node_modules/
+
+# Rust build output
+launcher/target/
+
+# Fabric build output and caches
+mod/build/
+mod/.gradle/
+mod/run/
+mod/.idea/
+
+# Editors and OS files
+.DS_Store
+.idea/
+.vscode/
