@@ -526,11 +526,11 @@ pub fn prepare(
 
     let mut mods_installed = 0usize;
     if install_mods && overlay.is_none() {
+        crate::mods::remove_bundled_mod(game_dir);
         note(progress, "Skipping mods: no compatible loader was found for this version.");
     } else if install_mods && loader.installs_fps_mods() {
         note(progress, "Installing FPS mods from Modrinth...");
         let installed = crate::mods::install_fps_mods(client, game_dir, mc_version)?;
-        let bundled = crate::mods::install_bundled_mod(game_dir)?;
         for item in &installed {
             note(
                 progress,
@@ -542,16 +542,42 @@ pub fn prepare(
                 ),
             );
         }
-        note(
-            progress,
-            format!(
-                "  {} Noir Client mod {} (embedded)",
-                if bundled.downloaded { "+" } else { "=" },
-                bundled.version
+        if installed.is_empty() {
+            note(
+                progress,
+                format!(
+                    "No automatic FPS mods are available for Minecraft {mc_version}. Optimized Java flags and options.txt are still applied."
+                ),
+            );
+        }
+        // The embedded Noir mod is compiled for one Minecraft version only. Adding it
+        // to another version makes Fabric Loader stop with an incompatible mod error.
+        let bundled = if crate::mods::bundled_mod_supports(mc_version) {
+            Some(crate::mods::install_bundled_mod(game_dir)?)
+        } else {
+            crate::mods::remove_bundled_mod(game_dir);
+            None
+        };
+        match &bundled {
+            Some(bundled) => note(
+                progress,
+                format!(
+                    "  {} Noir Client mod {} (embedded)",
+                    if bundled.downloaded { "+" } else { "=" },
+                    bundled.version
+                ),
             ),
-        );
-        mods_installed = installed.len() + 1;
+            None => note(
+                progress,
+                format!(
+                    "The Noir menu mod is built for Minecraft {} only. This version launches with the FPS mods only.",
+                    crate::mods::BUNDLED_MOD_MC_VERSION
+                ),
+            ),
+        }
+        mods_installed = installed.len() + usize::from(bundled.is_some());
     } else if install_mods {
+        crate::mods::remove_bundled_mod(game_dir);
         note(
             progress,
             format!(
@@ -1224,7 +1250,7 @@ fn read_installer_profile_id(installer: &Path) -> Result<String> {
 /// Start Java and wait for the game to exit. Returns the exit code.
 pub fn run(plan: &LaunchPlan) -> Result<i32> {
     let java = plan.java.clone().context(
-        "Java 21 was not found and could not be downloaded. Check your internet connection, or install Java 21 and set JAVA_HOME.",
+        "Java was not found and could not be downloaded. Check your internet connection, or install the Java this Minecraft version needs and set JAVA_HOME.",
     )?;
     let status = java_command(&java)
         .args(&plan.args)

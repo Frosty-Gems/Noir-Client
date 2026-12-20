@@ -10,8 +10,10 @@ import net.minecraft.client.util.InputUtil;
 import net.minecraft.text.Text;
 import org.lwjgl.glfw.GLFW;
 
-import java.util.Locale;
-
+/**
+ * Client entry point: key bindings, HUD, FPS presets, fullbright, zoom,
+ * toggle sprint/sneak, cosmetics, and the Right Shift menu.
+ */
 public final class NoirClient implements ClientModInitializer {
 	private static final String HUD_PREFIX = "\u00a7d\u00a7lNOIR \u00a77| ";
 
@@ -24,6 +26,7 @@ public final class NoirClient implements ClientModInitializer {
 	private static int ticks;
 	private static boolean zooming;
 	private static int savedFov;
+	private static boolean sneakToggled;
 
 	@Override
 	public void onInitializeClient() {
@@ -65,7 +68,7 @@ public final class NoirClient implements ClientModInitializer {
 			}
 
 			while (cyclePresetKey.wasPressed()) {
-				if (client.options == null) {
+				if (client.options == null || client.currentScreen != null) {
 					continue;
 				}
 
@@ -87,6 +90,8 @@ public final class NoirClient implements ClientModInitializer {
 				}
 
 				zoom(client);
+				toggleSneakTick(client);
+				toggleSprintTick(client);
 			}
 
 			ticks++;
@@ -104,34 +109,15 @@ public final class NoirClient implements ClientModInitializer {
 		HudRenderCallback.EVENT.register((context, tickCounter) -> {
 			MinecraftClient client = MinecraftClient.getInstance();
 
-			if (client.options == null || client.player == null || !config.showHud) {
+			if (client.options == null || client.player == null || config == null) {
 				return;
 			}
 
-			String preset = presets.current().label();
-			String lineOne = HUD_PREFIX + "\u00a7f" + preset + " \u00a78| \u00a7f"
-					+ client.getCurrentFps() + " FPS";
-			int y = 6;
-
-			context.drawTextWithShadow(client.textRenderer, lineOne, 6, y, 0xFFFFFF);
-			y += 12;
-
-			if (config.showCosmeticLine) {
-				String equipped = CosmeticState.equippedName();
-				String lineTwo = equipped == null
-						? "\u00a77No cosmetic equipped"
-						: "\u00a77Cosmetic \u00a78> \u00a7f" + equipped;
-
-				context.drawTextWithShadow(client.textRenderer, lineTwo, 6, y, 0xFFFFFF);
-				y += 12;
+			if (client.currentScreen instanceof NoirMenuScreen menu && menu.isEditingHud()) {
+				return;
 			}
 
-			if (config.showCoords) {
-				String coords = String.format(Locale.ROOT, "\u00a77XYZ \u00a7f%.1f \u00a78/ \u00a7f%.1f \u00a78/ \u00a7f%.1f",
-						client.player.getX(), client.player.getY(), client.player.getZ());
-
-				context.drawTextWithShadow(client.textRenderer, coords, 6, y, 0xFFFFFF);
-			}
+			HudManager.render(context, client, false, 0, 0);
 		});
 	}
 
@@ -149,6 +135,43 @@ public final class NoirClient implements ClientModInitializer {
 			client.options.getFov().setValue(savedFov);
 			zooming = false;
 		}
+	}
+
+	private static void toggleSneakTick(MinecraftClient client) {
+		if (!config.toggleSneak || client.currentScreen != null || client.player == null) {
+			sneakToggled = false;
+			return;
+		}
+
+		while (client.options.sneakKey.wasPressed()) {
+			sneakToggled = !sneakToggled;
+		}
+	}
+
+	private static void toggleSprintTick(MinecraftClient client) {
+		if (!config.toggleSprint || client.currentScreen != null || client.player == null) {
+			return;
+		}
+
+		if (client.options.forwardKey.isPressed()
+				&& !client.player.isSneaking()
+				&& !client.player.isSprinting()
+				&& client.player.getHungerManager().getFoodLevel() > 6) {
+			client.player.setSprinting(true);
+		}
+	}
+
+	/** Keeps the sneak key held down while toggle sneak is on. Used by the key binding mixin. */
+	public static boolean shouldForceSneak(KeyBinding binding) {
+		MinecraftClient client = MinecraftClient.getInstance();
+
+		return sneakToggled && config != null && config.toggleSneak
+				&& client != null && client.options != null && client.currentScreen == null
+				&& binding == client.options.sneakKey;
+	}
+
+	static void setSneakToggled(boolean value) {
+		sneakToggled = value;
 	}
 
 	static NoirConfig config() {

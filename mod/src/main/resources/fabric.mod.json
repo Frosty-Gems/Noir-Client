@@ -3,7 +3,7 @@
   "id": "noir-client",
   "version": "${version}",
   "name": "Noir Client",
-  "description": "Client-side Right Shift menu, FPS presets, HUD, zoom, fullbright, and particle cosmetics for Noir Client.",
+  "description": "Client-side Right Shift menu with a searchable module list, HUD editor, FPS presets, toggle sprint and sneak, zoom, fullbright, and particle cosmetics for Noir Client.",
   "authors": [
     "Noir Client"
   ],
@@ -17,6 +17,12 @@
       "dev.noir.client.NoirClient"
     ]
   },
+  "mixins": [
+    {
+      "config": "noir-client.mixins.json",
+      "environment": "client"
+    }
+  ],
   "depends": {
     "fabricloader": ">=0.16.0",
     "minecraft": "~1.21.4",

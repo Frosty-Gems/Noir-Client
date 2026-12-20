@@ -11,16 +11,54 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The compiled Noir mod (FPS presets, HUD, cosmetics) is embedded so a single
+/// The compiled Noir mod (menu, HUD, FPS presets, cosmetics) is embedded so a single
 /// launcher binary is enough for a new player. It is our own code, built from `mod/`.
-const BUNDLED_MOD: &[u8] = include_bytes!("../assets/noir-client-0.1.0.jar");
-pub const BUNDLED_MOD_FILENAME: &str = "noir-client-0.1.0.jar";
-pub const BUNDLED_MOD_VERSION: &str = "0.1.0";
+/// It is built against Minecraft 1.21.4, so it is only installed for that version.
+const BUNDLED_MOD: &[u8] = include_bytes!("../assets/noir-client-0.2.0.jar");
+pub const BUNDLED_MOD_FILENAME: &str = "noir-client-0.2.0.jar";
+pub const BUNDLED_MOD_VERSION: &str = "0.2.0";
+/// The only Minecraft version the embedded Noir mod supports.
+pub const BUNDLED_MOD_MC_VERSION: &str = "1.21.4";
+
+/// True when the embedded Noir mod can load on this Minecraft version.
+pub fn bundled_mod_supports(mc_version: &str) -> bool {
+    mc_version.trim() == BUNDLED_MOD_MC_VERSION
+}
+
+/// True for file names used by older or current copies of the embedded Noir mod.
+pub fn is_bundled_mod_name(filename: &str) -> bool {
+    filename == BUNDLED_MOD_FILENAME
+        || (filename.starts_with("noir-client-") && filename.ends_with(".jar"))
+}
+
+/// Delete any bundled Noir mod copy in `mods/` except `keep`. Older launcher
+/// versions wrote other names; two copies of the same mod stop Fabric from starting.
+fn remove_old_bundled_mods(mods_dir: &Path, keep: Option<&str>) {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if keep == Some(name.as_str()) {
+            continue;
+        }
+        let base = name.strip_suffix(".disabled").unwrap_or(&name);
+        if is_bundled_mod_name(base) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Remove every copy of the embedded Noir mod from `mods/`.
+pub fn remove_bundled_mod(game_dir: &Path) {
+    remove_old_bundled_mods(&game_dir.join("mods"), None);
+}
 
 /// Write the embedded Noir mod into `mods/` if it is missing or different.
 pub fn install_bundled_mod(game_dir: &Path) -> Result<ModInstall> {
     let mods_dir = game_dir.join("mods");
     fs::create_dir_all(&mods_dir).with_context(|| format!("Could not create {}", mods_dir.display()))?;
+    remove_old_bundled_mods(&mods_dir, Some(BUNDLED_MOD_FILENAME));
     let dest = mods_dir.join(BUNDLED_MOD_FILENAME);
     let downloaded = match fs::read(&dest) {
         Ok(existing) if existing == BUNDLED_MOD => false,
@@ -383,16 +421,9 @@ fn install_modrinth_file(
     })
 }
 
-fn install_one(client: &Client, mods_dir: &Path, slug: &str, mc_version: &str) -> Result<ModInstall> {
-    let versions = list_project_versions(client, slug, mc_version, "fabric")?;
-    let version = versions.first().with_context(|| {
-        format!("No Fabric build of {slug} is available for Minecraft {mc_version}")
-    })?;
-    let title = project_title(client, slug).unwrap_or_else(|| slug.to_owned());
-    install_modrinth_file(client, mods_dir, slug, &title, version)
-}
-
-/// Download the best available Fabric build of each mod for the given game version.
+/// Download the newest Fabric build of each mod that has one for this game version.
+/// A mod with no build for the version (or a failed download) is skipped so the
+/// launch still works on every Minecraft version Fabric supports.
 pub fn install_fps_mods(
     client: &Client,
     game_dir: &Path,
@@ -403,9 +434,9 @@ pub fn install_fps_mods(
 
     let mut installed = Vec::new();
     for slug in FPS_MODS {
-        let install = install_one(client, &mods_dir, slug, mc_version)
-            .with_context(|| format!("Could not install mod `{slug}` for Minecraft {mc_version}"))?;
-        installed.push(install);
+        if let Ok(Some(install)) = install_optional(client, &mods_dir, slug, mc_version, "fabric") {
+            installed.push(install);
+        }
     }
     Ok(installed)
 }
@@ -746,11 +777,38 @@ struct UpdateHit {
     #[serde(default)]
     id: String,
     #[serde(default)]
+    game_versions: Vec<String>,
+    #[serde(default)]
+    loaders: Vec<String>,
+    #[serde(default)]
     files: Vec<ModFileInfo>,
 }
 
-/// Ask Modrinth for newer files of the installed mods. Returns the updated mods.
-pub fn update_all_mods(client: &Client, game_dir: &Path) -> Result<Vec<ModInstall>> {
+/// True when a Modrinth update supports this instance's Minecraft version and loader.
+/// The update endpoint returns the newest file of a project without a version filter,
+/// so a newer file for another Minecraft version must be ignored.
+fn update_matches(hit: &UpdateHit, mc_version: &str, loader: crate::loader::Loader) -> bool {
+    let Some(loader_name) = loader.modrinth() else {
+        return false;
+    };
+    let game_ok = hit
+        .game_versions
+        .iter()
+        .any(|version| version == mc_version.trim());
+    let loader_ok = hit.loaders.iter().any(|name| {
+        name == loader_name || (loader_name == "quilt" && name == "fabric")
+    });
+    game_ok && loader_ok
+}
+
+/// Ask Modrinth for newer files of the installed mods that match this Minecraft
+/// version and loader. Returns the updated mods.
+pub fn update_all_mods(
+    client: &Client,
+    game_dir: &Path,
+    mc_version: &str,
+    loader: crate::loader::Loader,
+) -> Result<Vec<ModInstall>> {
     let mods_dir = game_dir.join("mods");
     let installed = installed_mods(game_dir)?;
     let mut by_hash: HashMap<String, InstalledMod> = HashMap::new();
@@ -791,6 +849,9 @@ pub fn update_all_mods(client: &Client, game_dir: &Path) -> Result<Vec<ModInstal
         let Some(old) = by_hash.get(&hash) else {
             continue;
         };
+        if !update_matches(&hit, mc_version, loader) {
+            continue;
+        }
         let Some(file) = hit.files.iter().find(|file| file.primary).or_else(|| hit.files.first()) else {
             continue;
         };
@@ -992,6 +1053,61 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("mods")).unwrap();
         dir
+    }
+
+    #[test]
+    fn bundled_mod_only_supports_its_own_minecraft_version() {
+        assert!(bundled_mod_supports("1.21.4"));
+        assert!(bundled_mod_supports(" 1.21.4 "));
+        assert!(!bundled_mod_supports("1.21.1"));
+        assert!(!bundled_mod_supports("1.20.1"));
+        assert!(!bundled_mod_supports("1.8.9"));
+        assert!(is_bundled_mod_name("noir-client-0.2.0.jar"));
+        assert!(is_bundled_mod_name("noir-client-0.1.0.jar"));
+        assert!(!is_bundled_mod_name("sodium-0.6.jar"));
+    }
+
+    #[test]
+    fn old_bundled_mod_copies_are_removed() {
+        let dir = temp_dir("bundled");
+        let mods = dir.join("mods");
+        fs::write(mods.join("noir-client-0.1.0.jar"), b"old").unwrap();
+        fs::write(mods.join("noir-client-0.2.0.jar.disabled"), b"off").unwrap();
+        fs::write(mods.join("sodium.jar"), b"keep").unwrap();
+        let install = install_bundled_mod(&dir).unwrap();
+        assert_eq!(install.path, mods.join(BUNDLED_MOD_FILENAME));
+        assert!(mods.join(BUNDLED_MOD_FILENAME).is_file());
+        assert!(!mods.join("noir-client-0.1.0.jar").exists());
+        assert!(!mods.join("noir-client-0.2.0.jar.disabled").exists());
+        assert!(mods.join("sodium.jar").is_file());
+
+        remove_bundled_mod(&dir);
+        assert!(!mods.join(BUNDLED_MOD_FILENAME).exists());
+        assert!(mods.join("sodium.jar").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mod_updates_require_matching_version_and_loader() {
+        let hit = |game_versions: &[&str], loaders: &[&str]| UpdateHit {
+            project_id: "AANobbMI".into(),
+            version_number: "0.6.0".into(),
+            id: "v1".into(),
+            game_versions: game_versions.iter().map(|v| (*v).to_owned()).collect(),
+            loaders: loaders.iter().map(|l| (*l).to_owned()).collect(),
+            files: Vec::new(),
+        };
+        let fabric = crate::loader::Loader::Fabric;
+        let quilt = crate::loader::Loader::Quilt;
+        let forge = crate::loader::Loader::Forge;
+        assert!(update_matches(&hit(&["1.21.4"], &["fabric"]), "1.21.4", fabric));
+        assert!(!update_matches(&hit(&["1.20.1"], &["fabric"]), "1.21.4", fabric));
+        assert!(!update_matches(&hit(&["1.21.4"], &["forge"]), "1.21.4", fabric));
+        assert!(update_matches(&hit(&["1.21.4"], &["fabric"]), "1.21.4", quilt));
+        assert!(update_matches(&hit(&["1.21.4"], &["neoforge"]), "1.21.4", forge) == false);
+        assert!(update_matches(&hit(&["1.21.4"], &["neoforge"]), "1.21.4", crate::loader::Loader::NeoForge));
+        assert!(!update_matches(&hit(&[], &["fabric"]), "1.21.4", fabric));
+        assert!(!update_matches(&hit(&["1.21.4"], &["fabric"]), "1.21.4", crate::loader::Loader::Vanilla));
     }
 
     #[test]

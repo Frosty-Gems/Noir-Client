@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "dev.noir.client.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "KeyBindingMixin",
+    "MouseMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

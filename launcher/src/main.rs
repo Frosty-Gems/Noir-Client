@@ -151,6 +151,9 @@ enum ModsCommand {
     Update {
         #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
         version: String,
+        /// fabric, quilt, forge, or neoforge
+        #[arg(long, default_value = "fabric")]
+        loader: String,
         #[arg(long)]
         game_dir: Option<PathBuf>,
     },
@@ -489,10 +492,17 @@ fn cmd_mods(args: ModsArgs) -> Result<()> {
             );
             Ok(())
         }
-        ModsCommand::Update { version, game_dir } => {
+        ModsCommand::Update {
+            version,
+            loader,
+            game_dir,
+        } => {
+            let loader = Loader::parse(&loader).with_context(|| {
+                format!("Unknown loader `{loader}`. Use fabric, quilt, forge, neoforge, or vanilla.")
+            })?;
             let dir = instance_game_dir(&version, game_dir.as_ref());
             let client = config::build_http_client(Duration::from_secs(180))?;
-            let updates = mods::update_all_mods(&client, &dir)?;
+            let updates = mods::update_all_mods(&client, &dir, &version, loader)?;
             if updates.is_empty() {
                 println!("All Modrinth mods are up to date.");
             } else {

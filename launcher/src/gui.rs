@@ -1296,7 +1296,7 @@ impl NoirApp {
                     ));
                 }
                 if loader.supports_mods() && prefs.mod_auto_update {
-                    match mods::update_all_mods(&client, &game_dir) {
+                    match mods::update_all_mods(&client, &game_dir, &version, loader) {
                         Ok(updates) if updates.is_empty() => {
                             if prefs.debug_mode {
                                 log("Mod update check: all Modrinth mods are up to date.");
@@ -1709,13 +1709,15 @@ impl NoirApp {
         self.mod_installing = Some("Modrinth update check".to_owned());
         self.mod_message = None;
         let dir = config::instance_dir(&self.prefs.version);
+        let version = self.prefs.version.clone();
+        let loader = active_loader(&self.prefs);
         let (tx, rx) = mpsc::channel();
         self.mod_install_rx = Some(rx);
         let repaint = ctx.clone();
         thread::spawn(move || {
             let result = (|| -> Result<String, String> {
                 let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
-                let updates = mods::update_all_mods(&client, &dir).map_err(err_text)?;
+                let updates = mods::update_all_mods(&client, &dir, &version, loader).map_err(err_text)?;
                 if updates.is_empty() {
                     Ok("All Modrinth mods are up to date.".to_owned())
                 } else {
