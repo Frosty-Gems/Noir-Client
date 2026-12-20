@@ -702,9 +702,11 @@ impl NoirApp {
                     Ok(result) => cosmetics_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        cosmetics_result = Some(Err(
-                            "The cosmetics request stopped unexpectedly.".to_owned()
-                        ));
+                        if cosmetics_result.is_none() {
+                            cosmetics_result = Some(Err(
+                                "The cosmetics request stopped unexpectedly.".to_owned()
+                            ));
+                        }
                         break;
                     }
                 }
@@ -730,9 +732,11 @@ impl NoirApp {
                     Ok(result) => servers_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        servers_result = Some(Err(
-                            "The server list request stopped unexpectedly.".to_owned()
-                        ));
+                        if servers_result.is_none() {
+                            servers_result = Some(Err(
+                                "The server list request stopped unexpectedly.".to_owned()
+                            ));
+                        }
                         break;
                     }
                 }
@@ -762,9 +766,11 @@ impl NoirApp {
                     Ok(result) => versions_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        versions_result = Some(Err(
-                            "The version list request stopped unexpectedly.".to_owned()
-                        ));
+                        if versions_result.is_none() {
+                            versions_result = Some(Err(
+                                "The version list request stopped unexpectedly.".to_owned()
+                            ));
+                        }
                         break;
                     }
                 }
@@ -794,7 +800,10 @@ impl NoirApp {
                     Ok(result) => search_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        search_result = Some(Err("The Modrinth search stopped unexpectedly.".to_owned()));
+                        if search_result.is_none() {
+                            search_result =
+                                Some(Err("The Modrinth search stopped unexpectedly.".to_owned()));
+                        }
                         break;
                     }
                 }
@@ -825,7 +834,10 @@ impl NoirApp {
                     Ok(result) => mod_versions_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        mod_versions_result = Some(Err("The version list stopped unexpectedly.".to_owned()));
+                        if mod_versions_result.is_none() {
+                            mod_versions_result =
+                                Some(Err("The version list stopped unexpectedly.".to_owned()));
+                        }
                         break;
                     }
                 }
@@ -851,9 +863,11 @@ impl NoirApp {
                     Ok(result) => cf_search_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        cf_search_result = Some(Err(
-                            "The CurseForge search stopped unexpectedly.".to_owned()
-                        ));
+                        if cf_search_result.is_none() {
+                            cf_search_result = Some(Err(
+                                "The CurseForge search stopped unexpectedly.".to_owned()
+                            ));
+                        }
                         break;
                     }
                 }
@@ -880,9 +894,11 @@ impl NoirApp {
                     Ok(result) => cf_files_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        cf_files_result = Some(Err(
-                            "The CurseForge file list stopped unexpectedly.".to_owned()
-                        ));
+                        if cf_files_result.is_none() {
+                            cf_files_result = Some(Err(
+                                "The CurseForge file list stopped unexpectedly.".to_owned()
+                            ));
+                        }
                         break;
                     }
                 }
@@ -908,7 +924,10 @@ impl NoirApp {
                     Ok(result) => install_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        install_result = Some(Err("The mod install stopped unexpectedly.".to_owned()));
+                        if install_result.is_none() {
+                            install_result =
+                                Some(Err("The mod install stopped unexpectedly.".to_owned()));
+                        }
                         break;
                     }
                 }
@@ -931,7 +950,10 @@ impl NoirApp {
                     Ok(result) => skin_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        skin_result = Some(Err("The skin action stopped unexpectedly.".to_owned()));
+                        if skin_result.is_none() {
+                            skin_result =
+                                Some(Err("The skin action stopped unexpectedly.".to_owned()));
+                        }
                         break;
                     }
                 }
@@ -961,7 +983,10 @@ impl NoirApp {
                     Ok(result) => capes_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        capes_result = Some(Err("The cape request stopped unexpectedly.".to_owned()));
+                        if capes_result.is_none() {
+                            capes_result =
+                                Some(Err("The cape request stopped unexpectedly.".to_owned()));
+                        }
                         break;
                     }
                 }
@@ -992,7 +1017,10 @@ impl NoirApp {
                     Ok(result) => local_result = Some(result),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        local_result = Some(Err("Creating the server stopped unexpectedly.".to_owned()));
+                        if local_result.is_none() {
+                            local_result =
+                                Some(Err("Creating the server stopped unexpectedly.".to_owned()));
+                        }
                         break;
                     }
                 }
@@ -5899,6 +5927,44 @@ mod tests {
         let text = frame_text(&mut app, &ctx);
         assert!(text.contains("1.0.449"));
         assert!(!text.contains("Showing 400"));
+    }
+
+    #[test]
+    fn finished_background_requests_keep_their_result_after_channel_closes() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Versions, None);
+        app.versions_loaded = false;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(vec![VersionEntry {
+            id: "1.20.1".into(),
+            version_type: "release".into(),
+            url: String::new(),
+        }]))
+        .unwrap();
+        drop(tx);
+        app.versions_rx = Some(rx);
+        app.versions_loading = true;
+        app.mod_searched = false;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Vec::new())).unwrap();
+        drop(tx);
+        app.mod_search_rx = Some(rx);
+        app.mod_searching = true;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Vec::new())).unwrap();
+        drop(tx);
+        app.cf_search_rx = Some(rx);
+        app.cf_searching = true;
+
+        app.poll_channels(&ctx);
+
+        assert!(app.versions_error.is_none());
+        assert!(app.versions_loaded);
+        assert_eq!(app.versions.len(), 1);
+        assert!(app.mod_results_error.is_none());
+        assert!(app.mod_searched);
+        assert!(app.cf_results_error.is_none());
     }
 
     #[test]
