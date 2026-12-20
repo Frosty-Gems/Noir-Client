@@ -301,6 +301,7 @@ fn loader_label(loader: Loader) -> String {
 enum Tab {
     Home,
     Versions,
+    AddMods,
     Mods,
     Skins,
     Cosmetics,
@@ -310,7 +311,6 @@ enum Tab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModsTab {
-    Browse,
     Installed,
     Profiles,
 }
@@ -516,7 +516,7 @@ impl NoirApp {
             versions_loaded: false,
             versions: Vec::new(),
             versions_error: None,
-            mods_tab: ModsTab::Browse,
+            mods_tab: ModsTab::Installed,
             mod_search: String::new(),
             mod_category: "all".to_owned(),
             mod_sort: "relevance".to_owned(),
@@ -1584,6 +1584,7 @@ impl NoirApp {
         self.cf_results_error = None;
         let version = self.prefs.version.clone();
         let query = self.mod_search.clone();
+        let category = self.mod_category.clone();
         let sort = self.mod_sort.clone();
         let (tx, rx) = mpsc::channel();
         self.cf_search_rx = Some(rx);
@@ -1592,7 +1593,14 @@ impl NoirApp {
             let result = if curseforge::has_key() {
                 config::build_http_client(Duration::from_secs(30))
                     .and_then(|client| {
-                        curseforge::search_mods(&client, &query, &version, loader_name, &sort)
+                        curseforge::search_mods(
+                            &client,
+                            &query,
+                            &version,
+                            loader_name,
+                            &category,
+                            &sort,
+                        )
                     })
                     .map_err(err_text)
             } else {
@@ -1831,6 +1839,7 @@ impl NoirApp {
         for (tab, icon, label) in [
             (Tab::Home, NavIcon::Home, "Home"),
             (Tab::Versions, NavIcon::Versions, "Versions"),
+            (Tab::AddMods, NavIcon::AddMods, "Add Mods"),
             (Tab::Mods, NavIcon::Mods, "Mods"),
             (Tab::Skins, NavIcon::Skins, "Skins"),
             (Tab::Cosmetics, NavIcon::Cosmetics, "Cosmetics"),
@@ -1884,6 +1893,7 @@ impl NoirApp {
             let title = match self.tab {
                 Tab::Home => "Home",
                 Tab::Versions => "Versions",
+                Tab::AddMods => "Add Mods",
                 Tab::Mods => "Mods",
                 Tab::Skins => "Skins",
                 Tab::Cosmetics => "Cosmetics",
@@ -1949,7 +1959,7 @@ impl NoirApp {
                     });
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Fabric, Quilt, Forge, and NeoForge install from their official sources. Add mods on the Mods page.")
+                    RichText::new("Fabric, Quilt, Forge, and NeoForge install from their official sources. Add mods on the Add Mods page.")
                         .size(11.5)
                         .color(MUTED),
                 );
@@ -2681,13 +2691,14 @@ impl NoirApp {
         heading(
             ui,
             "Mods",
-            "Browse Modrinth and CurseForge for mods that fit your loader and Minecraft version, manage the installed mods, and save mod profiles.",
+            "Manage the mods installed in this Minecraft version and save mod profiles. To add new mods, open the Add Mods page.",
         );
         self.sync_installed_mods();
 
+        let mut open_add = false;
         ui.horizontal(|ui| {
-            if chip_button(ui, "Browse Mods", self.mods_tab == ModsTab::Browse) {
-                self.mods_tab = ModsTab::Browse;
+            if primary_button(ui, "Add Mods") {
+                open_add = true;
             }
             ui.add_space(2.0);
             let installed_label = format!("Installed ({})", self.mods_installed.len());
@@ -2699,8 +2710,20 @@ impl NoirApp {
                 self.mods_tab = ModsTab::Profiles;
             }
         });
+        if open_add {
+            self.tab = Tab::AddMods;
+            return;
+        }
         ui.add_space(12.0);
+        self.mod_notice(ui);
 
+        match self.mods_tab {
+            ModsTab::Installed => self.mods_installed_tab(ui, ctx),
+            ModsTab::Profiles => self.mods_profiles_tab(ui, ctx),
+        }
+    }
+
+    fn mod_notice(&mut self, ui: &mut egui::Ui) {
         if let Some((message, is_error)) = self.mod_message.clone() {
             card(ui, |ui| {
                 ui.label(
@@ -2715,16 +2738,19 @@ impl NoirApp {
             loading(ui, &format!("Working on {busy}..."));
             ui.add_space(10.0);
         }
-
-        match self.mods_tab {
-            ModsTab::Browse => self.mods_browse(ui, ctx),
-            ModsTab::Installed => self.mods_installed_tab(ui, ctx),
-            ModsTab::Profiles => self.mods_profiles_tab(ui, ctx),
-        }
     }
 
-    fn mods_browse(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn add_mods_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let loader = active_loader(&self.prefs);
+        heading(
+            ui,
+            "Add Mods",
+            &format!(
+                "Choose a mod site and a category. Shows {} mods for Minecraft {}. Mods install into the instance of your selected version.",
+                loader.short(),
+                self.prefs.version
+            ),
+        );
         if !loader.supports_mods() {
             card(ui, |ui| {
                 ui.label(
@@ -2735,7 +2761,7 @@ impl NoirApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Mods need Fabric, Quilt, Forge, or NeoForge. Choose a loader on Home or in Settings, then come back to browse Modrinth and CurseForge.",
+                        "Mods need Fabric, Quilt, Forge, or NeoForge. Choose a loader on Home or in Settings, then come back to add mods from Modrinth or CurseForge.",
                     )
                     .size(12.5)
                     .color(MUTED),
@@ -2743,21 +2769,39 @@ impl NoirApp {
             });
             return;
         }
+        self.mod_notice(ui);
+
         let mut do_search = false;
         let mut switched_source = false;
         card(ui, |ui| {
+            section_label(ui, "MOD SITE");
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Source").size(12.0).color(MUTED));
-                if chip_button(ui, "Modrinth", !self.mod_curseforge) && self.mod_curseforge {
+                if site_card(
+                    ui,
+                    "Modrinth",
+                    "Open mod library. No account needed.",
+                    !self.mod_curseforge,
+                ) && self.mod_curseforge
+                {
                     self.mod_curseforge = false;
                     switched_source = true;
                 }
-                if chip_button(ui, "CurseForge", self.mod_curseforge) && !self.mod_curseforge {
+                ui.add_space(6.0);
+                if site_card(
+                    ui,
+                    "CurseForge",
+                    "Needs a free API key. Many Forge mods.",
+                    self.mod_curseforge,
+                ) && !self.mod_curseforge
+                {
                     self.mod_curseforge = true;
                     switched_source = true;
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(8.0);
+            section_label(ui, "SEARCH");
+            ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.mod_search)
@@ -2771,23 +2815,6 @@ impl NoirApp {
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     do_search = true;
                 }
-                egui::ComboBox::from_id_salt("mod_category")
-                    .selected_text(if self.mod_category == "all" {
-                        "All categories".to_owned()
-                    } else {
-                        self.mod_category.clone()
-                    })
-                    .width(130.0)
-                    .show_ui(ui, |ui| {
-                        for category in mods::MOD_CATEGORIES {
-                            let label = if *category == "all" {
-                                "All categories"
-                            } else {
-                                category
-                            };
-                            ui.selectable_value(&mut self.mod_category, (*category).to_owned(), label);
-                        }
-                    });
                 let sort_label = mods::MOD_SORTS
                     .iter()
                     .find(|(key, _)| *key == self.mod_sort)
@@ -2798,24 +2825,18 @@ impl NoirApp {
                     .width(140.0)
                     .show_ui(ui, |ui| {
                         for (key, label) in mods::MOD_SORTS {
-                            ui.selectable_value(&mut self.mod_sort, (*key).to_owned(), *label);
+                            if ui
+                                .selectable_value(&mut self.mod_sort, (*key).to_owned(), *label)
+                                .clicked()
+                            {
+                                do_search = true;
+                            }
                         }
                     });
-                if primary_button_enabled(ui, "Search", !self.mod_searching) {
+                if primary_button_enabled(ui, "Search", !self.mod_searching && !self.cf_searching) {
                     do_search = true;
                 }
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "Shows {} mods for Minecraft {} from {}. Mods install into the instance of your selected version.",
-                    loader.short(),
-                    self.prefs.version,
-                    if self.mod_curseforge { "CurseForge" } else { "Modrinth" }
-                ))
-                .size(12.0)
-                .color(MUTED),
-            );
         });
         if switched_source {
             self.open_project = None;
@@ -2831,11 +2852,47 @@ impl NoirApp {
         }
         ui.add_space(12.0);
 
-        if self.mod_curseforge {
-            self.cf_browse_results(ui, ctx);
-            return;
+        let mut switched_category = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(190.0);
+                card(ui, |ui| {
+                    section_label(ui, "CATEGORIES");
+                    ui.add_space(4.0);
+                    for category in mods::MOD_CATEGORIES {
+                        let label = mods::category_label(category);
+                        if category_button(ui, &label, self.mod_category == *category)
+                            && self.mod_category != *category
+                        {
+                            self.mod_category = (*category).to_owned();
+                            switched_category = true;
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                if self.mod_curseforge {
+                    self.cf_browse_results(ui, ctx);
+                } else {
+                    self.modrinth_browse_results(ui, ctx);
+                }
+            });
+        });
+        if switched_category {
+            self.open_project = None;
+            self.cf_open_mod = None;
+            if self.mod_curseforge {
+                self.start_cf_search(ctx);
+            } else {
+                self.start_mod_search(ctx);
+            }
         }
+    }
 
+    fn modrinth_browse_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.mod_searching && self.mod_results.is_empty() {
             loading(ui, "Searching Modrinth...");
             return;
@@ -3307,7 +3364,7 @@ impl NoirApp {
             card(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "No mods in this instance yet. Press PLAY with Fabric or Quilt to install the FPS mods, or add mods from the Browse tab (Modrinth or CurseForge).",
+                        "No mods in this instance yet. Press PLAY with Fabric or Quilt to install the FPS mods, or open the Add Mods page to install mods from Modrinth or CurseForge.",
                     )
                     .size(13.0)
                     .color(MUTED),
@@ -4676,7 +4733,7 @@ impl NoirApp {
             }
         }
 
-        if self.tab == Tab::Mods
+        if self.tab == Tab::AddMods
             && !self.mod_curseforge
             && !self.mod_searching
             && active_loader(&self.prefs).supports_mods()
@@ -4716,6 +4773,7 @@ impl NoirApp {
                     .show(ui, |ui| match self.tab {
                         Tab::Home => self.play_page(ui, ctx),
                         Tab::Versions => self.versions_page(ui, ctx),
+                        Tab::AddMods => self.add_mods_page(ui, ctx),
                         Tab::Mods => self.mods_page(ui, ctx),
                         Tab::Skins => self.skins_page(ui, ctx),
                         Tab::Cosmetics => self.cosmetics_page(ui, ctx),
@@ -4833,6 +4891,7 @@ fn draw_logo(ui: &mut egui::Ui) {
 enum NavIcon {
     Home,
     Versions,
+    AddMods,
     Mods,
     Skins,
     Cosmetics,
@@ -4866,6 +4925,16 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, color: Color32, icon: NavIcon
                     egui::StrokeKind::Middle,
                 );
             }
+        }
+        NavIcon::AddMods => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(14.0, 14.0)),
+                CornerRadius::same(3),
+                s,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)], s);
+            painter.line_segment([c + Vec2::new(0.0, -4.5), c + Vec2::new(0.0, 4.5)], s);
         }
         NavIcon::Mods => {
             painter.rect_stroke(
@@ -5169,6 +5238,98 @@ fn small_button(ui: &mut egui::Ui, text: &str) -> bool {
             .min_size(Vec2::new(0.0, 24.0)),
     )
     .clicked()
+}
+
+/// Large selectable card for the mod site choice on the Add Mods page.
+fn site_card(ui: &mut egui::Ui, title: &str, body: &str, selected: bool) -> bool {
+    let width = ((ui.available_width() - 8.0) / 2.0).clamp(170.0, 300.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if selected {
+        CARD_HI
+    } else if hovered {
+        CARD_HOVER
+    } else {
+        INPUT_BG
+    };
+    let stroke = if selected {
+        Stroke::new(1.5_f32, ACCENT)
+    } else if hovered {
+        Stroke::new(1.0_f32, ACCENT_HOVER)
+    } else {
+        Stroke::new(1.0_f32, BORDER)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(12), fill);
+    painter.rect_stroke(rect, CornerRadius::same(12), stroke, egui::StrokeKind::Inside);
+    painter.text(
+        Pos2::new(rect.left() + 14.0, rect.top() + 20.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(15.5),
+        if selected { TEXT } else { TEXT },
+    );
+    painter.text(
+        Pos2::new(rect.left() + 14.0, rect.top() + 43.0),
+        Align2::LEFT_CENTER,
+        truncate(body, 44),
+        FontId::proportional(11.5),
+        MUTED,
+    );
+    if selected {
+        painter.circle_filled(
+            Pos2::new(rect.right() - 15.0, rect.top() + 20.0),
+            4.0,
+            ACCENT_HOVER,
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+/// One category row in the category list on the Add Mods page.
+fn category_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if selected {
+        CARD_HI
+    } else if hovered {
+        CARD_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    if selected {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if selected || hovered { TEXT } else { MUTED };
+    painter.text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        truncate(label, 20),
+        FontId::proportional(13.0),
+        color,
+    );
+    if selected {
+        painter.circle_filled(
+            Pos2::new(rect.right() - 13.0, rect.center().y),
+            3.5,
+            ACCENT_HOVER,
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response.clicked()
 }
 
 /// Rounded filter chip for the Versions page.
@@ -5772,7 +5933,7 @@ mod tests {
             versions_loaded: true,
             versions: Vec::new(),
             versions_error: None,
-            mods_tab: ModsTab::Browse,
+            mods_tab: ModsTab::Installed,
             mod_search: String::new(),
             mod_category: "all".to_owned(),
             mod_sort: "relevance".to_owned(),
@@ -5887,10 +6048,10 @@ mod tests {
     }
 
     #[test]
-    fn vanilla_mods_page_asks_for_a_loader() {
+    fn vanilla_add_mods_page_asks_for_a_loader() {
         let ctx = egui::Context::default();
         configure_style(&ctx);
-        let mut app = test_app(Tab::Mods, None);
+        let mut app = test_app(Tab::AddMods, None);
         set_loader(&mut app.prefs, Loader::Vanilla);
         let _ = frame_text(&mut app, &ctx);
         let text = frame_text(&mut app, &ctx);
@@ -5902,13 +6063,25 @@ mod tests {
     fn curseforge_source_renders_switch_and_prompt() {
         let ctx = egui::Context::default();
         configure_style(&ctx);
-        let mut app = test_app(Tab::Mods, None);
+        let mut app = test_app(Tab::AddMods, None);
         app.mod_curseforge = true;
         let _ = frame_text(&mut app, &ctx);
         let text = frame_text(&mut app, &ctx);
-        assert!(text.contains("Source"));
+        assert!(text.contains("MOD SITE"));
+        assert!(text.contains("Modrinth"));
+        assert!(text.contains("CurseForge"));
+        assert!(text.contains("CATEGORIES"));
+        assert!(text.contains("All categories"));
+        assert!(text.contains("Optimization"));
         assert!(text.contains("Press Search to browse CurseForge mods."));
-        assert!(text.contains("from CurseForge"));
+    }
+
+    #[test]
+    fn category_labels_are_readable() {
+        assert_eq!(mods::category_label("all"), "All categories");
+        assert_eq!(mods::category_label("worldgen"), "World Gen");
+        assert_eq!(mods::category_label("optimization"), "Optimization");
+        assert_eq!(mods::category_label("custom"), "custom");
     }
 
     #[test]
@@ -5972,6 +6145,7 @@ mod tests {
         for tab in [
             Tab::Home,
             Tab::Versions,
+            Tab::AddMods,
             Tab::Mods,
             Tab::Skins,
             Tab::Cosmetics,
@@ -6000,13 +6174,21 @@ mod tests {
                     assert!(text.contains("Snapshots"));
                     assert!(text.contains("Java 21 or newer"));
                 }
-                Tab::Mods => {
-                    assert!(text.contains("Browse Mods"));
+                Tab::AddMods => {
+                    assert!(text.contains("Add Mods"));
+                    assert!(text.contains("MOD SITE"));
                     assert!(text.contains("Modrinth"));
                     assert!(text.contains("CurseForge"));
+                    assert!(text.contains("CATEGORIES"));
+                    assert!(text.contains("All categories"));
+                    assert!(text.contains("Optimization"));
+                    assert!(text.contains("No mods found"));
+                }
+                Tab::Mods => {
+                    assert!(text.contains("Add Mods"));
                     assert!(text.contains("Installed"));
                     assert!(text.contains("Profiles"));
-                    assert!(text.contains("No mods found"));
+                    assert!(text.contains("INSTANCE MODS"));
                 }
                 Tab::Skins => {
                     assert!(text.contains("SKIN LIBRARY"));

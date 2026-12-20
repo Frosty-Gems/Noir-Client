@@ -112,7 +112,7 @@ enum ModsCommand {
         /// fabric, quilt, forge, or neoforge
         #[arg(long, default_value = "fabric")]
         loader: String,
-        /// Modrinth category, for example optimization
+        /// Mod category, for example optimization (used by Modrinth and CurseForge)
         #[arg(long, default_value = "all")]
         category: String,
         /// relevance, downloads, newest, updated, or follows
@@ -383,7 +383,8 @@ fn cmd_mods(args: ModsArgs) -> Result<()> {
             let client = config::build_http_client(Duration::from_secs(30))?;
             if source == "curseforge" {
                 let loader_key = loader.key();
-                let hits = curseforge::search_mods(&client, &query, &version, loader_key, &sort)?;
+                let hits =
+                    curseforge::search_mods(&client, &query, &version, loader_key, &category, &sort)?;
                 if hits.is_empty() {
                     println!("No CurseForge mods found.");
                     return Ok(());

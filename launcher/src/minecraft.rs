@@ -530,7 +530,7 @@ pub fn prepare(
         note(
             progress,
             format!(
-                "Keeping the mods folder as it is: the automatic FPS mod set is for Fabric and Quilt. Add {} mods from the Mods page.",
+                "Keeping the mods folder as it is: the automatic FPS mod set is for Fabric and Quilt. Add {} mods from the Add Mods page.",
                 loader.short()
             ),
         );

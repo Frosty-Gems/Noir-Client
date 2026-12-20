@@ -164,6 +164,28 @@ pub const MOD_CATEGORIES: &[&str] = &[
     "transportation",
 ];
 
+/// Display label for a Modrinth category key.
+pub fn category_label(key: &str) -> String {
+    match key {
+        "all" => "All categories".to_owned(),
+        "optimization" => "Optimization".to_owned(),
+        "utility" => "Utility".to_owned(),
+        "management" => "Management".to_owned(),
+        "gameplay" => "Gameplay".to_owned(),
+        "decoration" => "Decoration".to_owned(),
+        "library" => "Library".to_owned(),
+        "worldgen" => "World Gen".to_owned(),
+        "equipment" => "Equipment".to_owned(),
+        "magic" => "Magic".to_owned(),
+        "technology" => "Technology".to_owned(),
+        "adventure" => "Adventure".to_owned(),
+        "mobs" => "Mobs".to_owned(),
+        "storage" => "Storage".to_owned(),
+        "transportation" => "Transportation".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// Sort options offered in the Mods browser.
 pub const MOD_SORTS: &[(&str, &str)] = &[
     ("relevance", "Relevance"),

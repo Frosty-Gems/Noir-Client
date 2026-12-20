@@ -34,7 +34,11 @@ pub struct CfAuthor {
 #[serde(rename_all = "camelCase")]
 pub struct CfCategory {
     #[serde(default)]
+    pub id: u32,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub slug: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -242,13 +246,87 @@ fn encode_segment(text: &str) -> String {
     out
 }
 
+/// List the Minecraft mod categories CurseForge offers (class 6).
+pub fn list_categories(client: &Client) -> Result<Vec<CfCategory>> {
+    let key = require_key()?;
+    let url = format!("{API_BASE}/categories");
+    let response = client
+        .get(&url)
+        .header("x-api-key", key)
+        .header("Accept", "application/json")
+        .query(&[
+            ("gameId", GAME_ID.to_string()),
+            ("classId", MOD_CLASS_ID.to_string()),
+        ])
+        .send()
+        .with_context(|| "Could not reach CurseForge")?;
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if !status.is_success() {
+        bail!("{}", api_error(status, &text));
+    }
+    let parsed: CfResponse<Vec<CfCategory>> =
+        serde_json::from_str(&text).with_context(|| "CurseForge returned bad category JSON")?;
+    Ok(parsed.data)
+}
+
+/// Names CurseForge uses for one of our generic category keys.
+fn category_aliases(key: &str) -> &'static [&'static str] {
+    match key {
+        "optimization" => &["optimization", "performance"],
+        "utility" => &["utility-qol", "utility"],
+        "management" => &["management", "server-utility"],
+        "gameplay" => &["gameplay"],
+        "decoration" => &["decoration", "cosmetic"],
+        "library" => &["library-api", "library"],
+        "worldgen" => &["world-gen", "worldgen", "world gen"],
+        "equipment" => &["armor-weapons-tools", "equipment"],
+        "magic" => &["magic"],
+        "technology" => &["technology"],
+        "adventure" => &["adventure-rpg", "adventure"],
+        "mobs" => &["mobs"],
+        "storage" => &["storage"],
+        "transportation" => &["transportation"],
+        _ => &[],
+    }
+}
+
+/// True when a CurseForge category matches one of our generic category keys.
+fn category_matches(key: &str, category: &CfCategory) -> bool {
+    let aliases = category_aliases(key);
+    if aliases.is_empty() {
+        return false;
+    }
+    let slug = category.slug.trim().to_ascii_lowercase();
+    let name = category.name.trim().to_ascii_lowercase();
+    let normalized_name = name.replace([' ', '_'], "-");
+    aliases.iter().any(|alias| {
+        slug == *alias || name == *alias || normalized_name == *alias
+    })
+}
+
+/// Find the CurseForge category id for a generic category key, if any.
+pub fn resolve_category_id(client: &Client, key: &str) -> Result<Option<u32>> {
+    let key = key.trim().to_ascii_lowercase();
+    if key.is_empty() || key == "all" || category_aliases(&key).is_empty() {
+        return Ok(None);
+    }
+    let categories = list_categories(client)?;
+    Ok(categories
+        .iter()
+        .find(|category| category_matches(&key, category))
+        .map(|category| category.id))
+}
+
 /// Search CurseForge mods (class 6) for a Minecraft version and loader.
 /// `loader` is `fabric`, `quilt`, `forge`, or `neoforge`.
+/// `category` uses the same keys as the Modrinth category list; `all` is no filter.
 pub fn search_mods(
     client: &Client,
     query: &str,
     mc_version: &str,
     loader: &str,
+    category: &str,
     sort: &str,
 ) -> Result<Vec<CfMod>> {
     let key = require_key()?;
@@ -272,6 +350,9 @@ pub fn search_mods(
     ];
     if !mc_version.trim().is_empty() {
         params.push(("gameVersion", mc_version.trim().to_owned()));
+    }
+    if let Some(category_id) = resolve_category_id(client, category)? {
+        params.push(("categoryId", category_id.to_string()));
     }
     let url = format!("{API_BASE}/mods/search");
     let response = client
@@ -481,6 +562,30 @@ mod tests {
         assert_eq!(file_download_url(&file), cdn_url(55, "x.jar"));
         assert_eq!(file.sha1(), Some("abc"));
         assert_eq!(file.release_label(), "release");
+    }
+
+    #[test]
+    fn category_keys_map_to_curseforge_categories() {
+        let category = |id: u32, name: &str, slug: &str| CfCategory {
+            id,
+            name: name.to_owned(),
+            slug: slug.to_owned(),
+        };
+        let performance = category(409, "Performance", "optimization");
+        let utility = category(421, "Utility & QoL", "utility-qol");
+        let library = category(406, "API and Library", "library-api");
+        let worldgen = category(418, "World Gen", "world-gen");
+        let tools = category(428, "Armor, Tools, and Weapons", "armor-weapons-tools");
+        let magic = category(420, "Magic", "magic");
+        assert!(category_matches("optimization", &performance));
+        assert!(category_matches("utility", &utility));
+        assert!(category_matches("library", &library));
+        assert!(category_matches("worldgen", &worldgen));
+        assert!(category_matches("equipment", &tools));
+        assert!(category_matches("magic", &magic));
+        assert!(!category_matches("magic", &utility));
+        assert!(!category_matches("all", &magic));
+        assert!(!category_matches("unknown", &magic));
     }
 
     #[test]
