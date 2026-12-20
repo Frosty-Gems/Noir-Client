@@ -9,6 +9,10 @@ use crate::actions;
 use crate::api::{self, ServerInfo};
 use crate::config::{self, Account, Cosmetic, CosmeticsFile};
 use crate::minecraft::{self, VersionEntry};
+use crate::mods::{self, InstalledMod, ModProfiles, ModSearchHit, ProjectVersion};
+use crate::server::{self, LocalServerConfig, LocalServerProcess, ServerSnapshot};
+use crate::skins::{self, Cape, SkinLibrary};
+use image::RgbaImage;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect,
     RichText, Sense, Stroke, TextStyle, Vec2,
@@ -74,6 +78,28 @@ struct Prefs {
     version: String,
     #[serde(default = "default_fabric")]
     fabric: bool,
+    /// Extra JVM arguments, split on spaces (for example `-XX:+UseG1GC`).
+    #[serde(default)]
+    jvm_args: String,
+    /// Game window width; 0 means the Minecraft default.
+    #[serde(default)]
+    window_width: u32,
+    /// Game window height; 0 means the Minecraft default.
+    #[serde(default)]
+    window_height: u32,
+    /// Check Modrinth for mod updates before launch.
+    #[serde(default = "default_true")]
+    mod_auto_update: bool,
+    /// Show the launch log card on Home.
+    #[serde(default = "default_true")]
+    show_log: bool,
+    /// Add extra launcher log lines and pass `-Dnoir.debug=true` to Java.
+    #[serde(default)]
+    debug_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_username() -> String {
@@ -101,6 +127,12 @@ impl Default for Prefs {
             api_url: String::new(),
             version: default_version(),
             fabric: default_fabric(),
+            jvm_args: String::new(),
+            window_width: 0,
+            window_height: 0,
+            mod_auto_update: true,
+            show_log: true,
+            debug_mode: false,
         }
     }
 }
@@ -247,9 +279,51 @@ fn loader_label(fabric: bool) -> String {
 enum Tab {
     Home,
     Versions,
+    Mods,
+    Skins,
     Cosmetics,
     Servers,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModsTab {
+    Browse,
+    Installed,
+    Profiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServersView {
+    Hosted,
+    Local,
+}
+
+/// Form fields for a new local server on this PC.
+struct LocalForm {
+    name: String,
+    version: String,
+    port: String,
+    memory: String,
+    slots: String,
+    motd: String,
+    online_mode: bool,
+    eula: bool,
+}
+
+impl LocalForm {
+    fn new(version: &str) -> Self {
+        Self {
+            name: String::new(),
+            version: version.to_owned(),
+            port: "25565".to_owned(),
+            memory: "2G".to_owned(),
+            slots: "10".to_owned(),
+            motd: "A Noir local server".to_owned(),
+            online_mode: false,
+            eula: false,
+        }
+    }
 }
 
 enum LaunchMsg {
@@ -269,6 +343,12 @@ enum LinkMsg {
 type CosmeticsResult = Result<CosmeticsFile, String>;
 type ServersResult = Result<Vec<ServerInfo>, String>;
 type VersionsResult = Result<Vec<VersionEntry>, String>;
+type ModSearchResult = Result<Vec<ModSearchHit>, String>;
+type ModVersionsResult = Result<Vec<ProjectVersion>, String>;
+type ModInstallResult = Result<String, String>;
+type SkinResult = Result<String, String>;
+type CapesResult = Result<Vec<Cape>, String>;
+type LocalCreateResult = Result<String, String>;
 
 struct NoirApp {
     tab: Tab,
@@ -305,6 +385,61 @@ struct NoirApp {
     versions_loaded: bool,
     versions: Vec<VersionEntry>,
     versions_error: Option<String>,
+
+    // Mods page.
+    mods_tab: ModsTab,
+    mod_search: String,
+    mod_category: String,
+    mod_sort: String,
+    mod_results: Vec<ModSearchHit>,
+    mod_results_error: Option<String>,
+    mod_search_rx: Option<Receiver<ModSearchResult>>,
+    mod_searching: bool,
+    mod_searched: bool,
+    mod_results_version: String,
+    open_project: Option<String>,
+    mod_versions: Vec<ProjectVersion>,
+    mod_versions_loading: bool,
+    mod_versions_error: Option<String>,
+    mod_versions_rx: Option<Receiver<ModVersionsResult>>,
+    mod_install_rx: Option<Receiver<ModInstallResult>>,
+    mod_installing: Option<String>,
+    mod_message: Option<(String, bool)>,
+    mods_installed: Vec<InstalledMod>,
+    mods_installed_error: Option<String>,
+    mod_local_path: String,
+    profiles: ModProfiles,
+    profile_name: String,
+    profile_code_in: String,
+
+    // Skins page.
+    skin_library: SkinLibrary,
+    skin_player_input: String,
+    skin_name_input: String,
+    skin_model: String,
+    skin_file_path: String,
+    skin_preview_id: Option<String>,
+    skin_texture: Option<RgbaImage>,
+    skin_busy: bool,
+    skin_rx: Option<Receiver<SkinResult>>,
+    skin_message: Option<(String, bool)>,
+    capes: Vec<Cape>,
+    capes_rx: Option<Receiver<CapesResult>>,
+    capes_loading: bool,
+    capes_error: Option<String>,
+    capes_loaded: bool,
+    capes_message: Option<(String, bool)>,
+
+    // Servers page: hosted plus local PC servers.
+    servers_view: ServersView,
+    local_servers: Vec<LocalServerConfig>,
+    local_form: LocalForm,
+    local_create_rx: Option<Receiver<LocalCreateResult>>,
+    local_creating: bool,
+    local_message: Option<(String, bool)>,
+    local_process: Option<LocalServerProcess>,
+    local_pending_delete: Option<String>,
+    local_console: String,
 }
 
 impl NoirApp {
@@ -315,6 +450,7 @@ impl NoirApp {
         Self {
             tab: Tab::Home,
             saved_prefs: prefs.clone(),
+            local_form: LocalForm::new(&prefs.version),
             prefs,
             account,
             launching: false,
@@ -342,6 +478,54 @@ impl NoirApp {
             versions_loaded: false,
             versions: Vec::new(),
             versions_error: None,
+            mods_tab: ModsTab::Browse,
+            mod_search: String::new(),
+            mod_category: "all".to_owned(),
+            mod_sort: "relevance".to_owned(),
+            mod_results: Vec::new(),
+            mod_results_error: None,
+            mod_search_rx: None,
+            mod_searching: false,
+            mod_searched: false,
+            mod_results_version: String::new(),
+            open_project: None,
+            mod_versions: Vec::new(),
+            mod_versions_loading: false,
+            mod_versions_error: None,
+            mod_versions_rx: None,
+            mod_install_rx: None,
+            mod_installing: None,
+            mod_message: None,
+            mods_installed: Vec::new(),
+            mods_installed_error: None,
+            mod_local_path: String::new(),
+            profiles: mods::load_profiles(),
+            profile_name: String::new(),
+            profile_code_in: String::new(),
+            skin_library: skins::load_library(),
+            skin_player_input: String::new(),
+            skin_name_input: String::new(),
+            skin_model: "auto".to_owned(),
+            skin_file_path: String::new(),
+            skin_preview_id: None,
+            skin_texture: None,
+            skin_busy: false,
+            skin_rx: None,
+            skin_message: None,
+            capes: Vec::new(),
+            capes_rx: None,
+            capes_loading: false,
+            capes_error: None,
+            capes_loaded: false,
+            capes_message: None,
+            servers_view: ServersView::Hosted,
+            local_servers: Vec::new(),
+            local_create_rx: None,
+            local_creating: false,
+            local_message: None,
+            local_process: None,
+            local_pending_delete: None,
+            local_console: String::new(),
         }
     }
 
@@ -351,6 +535,13 @@ impl NoirApp {
             || self.cosmetics_rx.is_some()
             || self.servers_rx.is_some()
             || self.versions_rx.is_some()
+            || self.mod_search_rx.is_some()
+            || self.mod_versions_rx.is_some()
+            || self.mod_install_rx.is_some()
+            || self.skin_rx.is_some()
+            || self.capes_rx.is_some()
+            || self.local_create_rx.is_some()
+            || self.local_process.as_ref().is_some_and(|p| p.is_running())
     }
 
     fn reset_account_data(&mut self) {
@@ -539,6 +730,173 @@ impl NoirApp {
                     self.versions_error = Some(message);
                     self.versions_loaded = false;
                 }
+            }
+        }
+
+        // Modrinth search messages.
+        let mut search_result: Option<ModSearchResult> = None;
+        if let Some(rx) = &self.mod_search_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => search_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        search_result = Some(Err("The Modrinth search stopped unexpectedly.".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = search_result {
+            self.mod_search_rx = None;
+            self.mod_searching = false;
+            match result {
+                Ok(list) => {
+                    self.mod_results = list;
+                    self.mod_results_error = None;
+                    self.mod_searched = true;
+                    self.mod_results_version = self.prefs.version.clone();
+                }
+                Err(message) => {
+                    self.mod_results_error = Some(message);
+                    self.mod_searched = true;
+                }
+            }
+        }
+
+        // Mod version list messages.
+        let mut mod_versions_result: Option<ModVersionsResult> = None;
+        if let Some(rx) = &self.mod_versions_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => mod_versions_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        mod_versions_result = Some(Err("The version list stopped unexpectedly.".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = mod_versions_result {
+            self.mod_versions_rx = None;
+            self.mod_versions_loading = false;
+            match result {
+                Ok(list) => {
+                    self.mod_versions = list;
+                    self.mod_versions_error = None;
+                }
+                Err(message) => self.mod_versions_error = Some(message),
+            }
+        }
+
+        // Mod install messages.
+        let mut install_result: Option<ModInstallResult> = None;
+        if let Some(rx) = &self.mod_install_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => install_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        install_result = Some(Err("The mod install stopped unexpectedly.".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = install_result {
+            self.mod_install_rx = None;
+            self.mod_installing = None;
+            match result {
+                Ok(message) => self.mod_message = Some((message, false)),
+                Err(message) => self.mod_message = Some((message, true)),
+            }
+        }
+
+        // Skin job messages.
+        let mut skin_result: Option<SkinResult> = None;
+        if let Some(rx) = &self.skin_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => skin_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        skin_result = Some(Err("The skin action stopped unexpectedly.".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = skin_result {
+            self.skin_rx = None;
+            self.skin_busy = false;
+            self.skin_library = skins::load_library();
+            self.skin_texture = None;
+            if let Some(id) = &self.skin_preview_id {
+                if !self.skin_library.skins.iter().any(|skin| &skin.id == id) {
+                    self.skin_preview_id = None;
+                }
+            }
+            match result {
+                Ok(message) => self.skin_message = Some((message, false)),
+                Err(message) => self.skin_message = Some((message, true)),
+            }
+        }
+
+        // Cape messages.
+        let mut capes_result: Option<CapesResult> = None;
+        if let Some(rx) = &self.capes_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => capes_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        capes_result = Some(Err("The cape request stopped unexpectedly.".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = capes_result {
+            self.capes_rx = None;
+            self.capes_loading = false;
+            match result {
+                Ok(list) => {
+                    self.capes = list;
+                    self.capes_error = None;
+                    self.capes_loaded = true;
+                    self.capes_message = Some(("Cape list updated.".to_owned(), false));
+                }
+                Err(message) => {
+                    self.capes_error = Some(message);
+                    self.capes_loaded = false;
+                }
+            }
+        }
+
+        // Local server create messages.
+        let mut local_result: Option<LocalCreateResult> = None;
+        if let Some(rx) = &self.local_create_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => local_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        local_result = Some(Err("Creating the server stopped unexpectedly.".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = local_result {
+            self.local_create_rx = None;
+            self.local_creating = false;
+            match result {
+                Ok(message) => {
+                    self.local_message = Some((message, false));
+                    self.local_servers = server::list_local_servers();
+                }
+                Err(message) => self.local_message = Some((message, true)),
             }
         }
     }
@@ -778,6 +1136,43 @@ impl NoirApp {
                 }
 
                 let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                if prefs.debug_mode {
+                    log(&format!(
+                        "Debug: game folder {}, memory {memory}, loader {}",
+                        game_dir.display(),
+                        loader_label(fabric)
+                    ));
+                }
+                if fabric && prefs.mod_auto_update {
+                    match mods::update_all_mods(&client, &game_dir) {
+                        Ok(updates) if updates.is_empty() => {
+                            if prefs.debug_mode {
+                                log("Mod update check: all Modrinth mods are up to date.");
+                            }
+                        }
+                        Ok(updates) => {
+                            for item in &updates {
+                                log(&format!("Updated mod {} to {}", item.name, item.version));
+                            }
+                        }
+                        Err(error) => log(&format!(
+                            "Warning: mod update check failed ({error:#}). Continuing."
+                        )),
+                    }
+                }
+                let mut extra_args: Vec<String> = prefs
+                    .jvm_args
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                if prefs.debug_mode {
+                    extra_args.push("-Dnoir.debug=true".to_owned());
+                }
+                let window = if prefs.window_width >= 320 && prefs.window_height >= 240 {
+                    Some((prefs.window_width, prefs.window_height))
+                } else {
+                    None
+                };
                 let plan = minecraft::prepare(
                     &client,
                     &game_dir,
@@ -791,6 +1186,8 @@ impl NoirApp {
                     &auth,
                     &memory,
                     server,
+                    &extra_args,
+                    window,
                     Some(&log),
                 )
                 .map_err(err_text)?;
@@ -830,6 +1227,326 @@ impl NoirApp {
         });
     }
 
+    /// Check every game file for the chosen version again and download missing or
+    /// damaged ones. Uses the same background channel as Play, without starting Java.
+    fn repair_game(&mut self, ctx: &egui::Context) {
+        if self.launching || self.game_running {
+            return;
+        }
+        let version = self.prefs.version.trim().to_owned();
+        if version.is_empty() {
+            self.launch_error = Some("Choose a Minecraft version first.".to_owned());
+            return;
+        }
+        let memory = match config::parse_memory(&self.prefs.memory) {
+            Ok(memory) => memory,
+            Err(error) => {
+                self.launch_error = Some(error.to_string());
+                return;
+            }
+        };
+        let fabric = self.prefs.fabric;
+        let prefs = self.prefs.clone();
+        self.launching = true;
+        self.launch_error = None;
+        self.launch_log.clear();
+        push_log(
+            &mut self.launch_log,
+            format!("Repairing Minecraft {version} files ({}),", loader_label(fabric)),
+        );
+        let (tx, rx) = mpsc::channel();
+        self.launch_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let repaint_log = repaint.clone();
+            let log_tx = tx.clone();
+            let log = move |line: &str| {
+                let _ = log_tx.send(LaunchMsg::Log(line.to_owned()));
+                repaint_log.request_repaint();
+            };
+            let result = (|| -> Result<(), String> {
+                let game_dir = config::instance_dir(&version);
+                fs::create_dir_all(&game_dir)
+                    .map_err(|error| format!("Could not create {}: {error}", game_dir.display()))?;
+                minecraft::clear_natives(&game_dir);
+                let username = prefs.username.trim();
+                let auth = actions::resolve_auth(if username.is_empty() { None } else { Some(username) })
+                    .map_err(err_text)?;
+                let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                let plan = minecraft::prepare(
+                    &client,
+                    &game_dir,
+                    &version,
+                    if fabric {
+                        Some(config::DEFAULT_FABRIC_LOADER)
+                    } else {
+                        None
+                    },
+                    fabric,
+                    &auth,
+                    &memory,
+                    None,
+                    &[],
+                    None,
+                    Some(&log),
+                )
+                .map_err(err_text)?;
+                log(&format!(
+                    "Repair finished: {} classpath entries, {} mods installed.",
+                    plan.classpath_entries, plan.mods_installed
+                ));
+                Ok(())
+            })();
+            let _ = tx.send(LaunchMsg::Finished(result));
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_mod_search(&mut self, ctx: &egui::Context) {
+        if self.mod_searching {
+            return;
+        }
+        self.mod_searching = true;
+        self.mod_results_error = None;
+        let version = self.prefs.version.clone();
+        self.mod_results_version = version.clone();
+        let query = self.mod_search.clone();
+        let category = self.mod_category.clone();
+        let sort = self.mod_sort.clone();
+        let (tx, rx) = mpsc::channel();
+        self.mod_search_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = config::build_http_client(Duration::from_secs(30))
+                .and_then(|client| mods::search_mods(&client, &query, &version, &category, &sort))
+                .map_err(err_text);
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn open_mod_project(&mut self, ctx: &egui::Context, project_id: &str) {
+        if self.open_project.as_deref() == Some(project_id) {
+            self.open_project = None;
+            return;
+        }
+        self.open_project = Some(project_id.to_owned());
+        self.mod_versions.clear();
+        self.mod_versions_error = None;
+        self.mod_versions_loading = true;
+        let project = project_id.to_owned();
+        let version = self.prefs.version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.mod_versions_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = config::build_http_client(Duration::from_secs(30))
+                .and_then(|client| mods::list_project_versions(&client, &project, &version))
+                .map_err(err_text);
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn install_mod(
+        &mut self,
+        ctx: &egui::Context,
+        project_id: String,
+        slug: String,
+        title: String,
+        version: ProjectVersion,
+    ) {
+        if self.mod_install_rx.is_some() {
+            return;
+        }
+        self.mod_installing = Some(format!("{title} {}", version.version_number));
+        self.mod_message = None;
+        let version_number = version.version_number.clone();
+        let dir = config::instance_dir(&self.prefs.version);
+        let (tx, rx) = mpsc::channel();
+        self.mod_install_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                fs::create_dir_all(&dir)
+                    .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+                let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                let install = mods::install_project_version(
+                    &client,
+                    &dir,
+                    &project_id,
+                    &slug,
+                    &title,
+                    &version,
+                )
+                .map_err(err_text)?;
+                Ok(format!(
+                    "Installed {} {} ({}). Press PLAY to use it.",
+                    title,
+                    version_number,
+                    install.path.display()
+                ))
+            })();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn install_latest_mod(&mut self, ctx: &egui::Context, slug: String, title: String) {
+        if self.mod_install_rx.is_some() {
+            return;
+        }
+        self.mod_installing = Some(format!("{title} (latest)"));
+        self.mod_message = None;
+        let dir = config::instance_dir(&self.prefs.version);
+        let mc_version = self.prefs.version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.mod_install_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                fs::create_dir_all(&dir)
+                    .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+                let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                let install = mods::install_latest(&client, &dir, &slug, &mc_version).map_err(err_text)?;
+                Ok(format!(
+                    "Installed {} {}. Press PLAY to use it.",
+                    install.name, install.version
+                ))
+            })();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn update_mods_now(&mut self, ctx: &egui::Context) {
+        if self.mod_install_rx.is_some() {
+            return;
+        }
+        self.mod_installing = Some("Modrinth update check".to_owned());
+        self.mod_message = None;
+        let dir = config::instance_dir(&self.prefs.version);
+        let (tx, rx) = mpsc::channel();
+        self.mod_install_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                let updates = mods::update_all_mods(&client, &dir).map_err(err_text)?;
+                if updates.is_empty() {
+                    Ok("All Modrinth mods are up to date.".to_owned())
+                } else {
+                    let names: Vec<String> = updates
+                        .iter()
+                        .map(|item| format!("{} {}", item.name, item.version))
+                        .collect();
+                    Ok(format!("Updated: {}", names.join(", ")))
+                }
+            })();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn spawn_skin_job<F>(&mut self, ctx: &egui::Context, job: F)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        if self.skin_rx.is_some() {
+            return;
+        }
+        self.skin_busy = true;
+        self.skin_message = None;
+        let (tx, rx) = mpsc::channel();
+        self.skin_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = job();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn fetch_capes(&mut self, ctx: &egui::Context, equip: Option<Option<String>>) {
+        if self.capes_rx.is_some() {
+            return;
+        }
+        self.capes_loading = true;
+        self.capes_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.capes_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<Vec<Cape>, String> {
+                let client = config::build_http_client(Duration::from_secs(30)).map_err(err_text)?;
+                if let Some(cape) = equip {
+                    skins::equip_cape(&client, cape.as_deref()).map_err(err_text)?;
+                }
+                skins::list_capes(&client).map_err(err_text)
+            })();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn create_local_server_from_form(&mut self, ctx: &egui::Context) {
+        if self.local_creating {
+            return;
+        }
+        if !self.local_form.eula {
+            self.local_message =
+                Some(("Tick the Minecraft EULA box first (https://aka.ms/MinecraftEula).".to_owned(), true));
+            return;
+        }
+        let port: u16 = match self.local_form.port.trim().parse() {
+            Ok(port) if port > 0 => port,
+            _ => {
+                self.local_message = Some(("Port must be a number from 1 to 65535.".to_owned(), true));
+                return;
+            }
+        };
+        let slots: u32 = match self.local_form.slots.trim().parse() {
+            Ok(slots) if (1..=100).contains(&slots) => slots,
+            _ => {
+                self.local_message =
+                    Some(("Player slots must be a number from 1 to 100.".to_owned(), true));
+                return;
+            }
+        };
+        let config_value = LocalServerConfig {
+            name: self.local_form.name.trim().to_owned(),
+            version: self.local_form.version.trim().to_owned(),
+            port,
+            memory: self.local_form.memory.clone(),
+            max_players: slots,
+            motd: self.local_form.motd.trim().to_owned(),
+            online_mode: self.local_form.online_mode,
+        };
+        if let Err(error) = server::validate_config(&config_value) {
+            self.local_message = Some((error.to_string(), true));
+            return;
+        }
+        self.local_creating = true;
+        self.local_message = None;
+        let (tx, rx) = mpsc::channel();
+        self.local_create_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                let dir = server::create_local_server(&client, &config_value, None).map_err(err_text)?;
+                Ok(format!(
+                    "Created `{}` in {}. Join address: 127.0.0.1:{}. Press Start to run it.",
+                    config_value.name,
+                    dir.display(),
+                    config_value.port
+                ))
+            })();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
     fn join_server(&mut self, address: &str, ctx: &egui::Context) {
         self.prefs.server = address.to_owned();
         self.tab = Tab::Home;
@@ -864,6 +1581,8 @@ impl NoirApp {
         for (tab, icon, label) in [
             (Tab::Home, NavIcon::Home, "Home"),
             (Tab::Versions, NavIcon::Versions, "Versions"),
+            (Tab::Mods, NavIcon::Mods, "Mods"),
+            (Tab::Skins, NavIcon::Skins, "Skins"),
             (Tab::Cosmetics, NavIcon::Cosmetics, "Cosmetics"),
             (Tab::Servers, NavIcon::Servers, "Servers"),
             (Tab::Settings, NavIcon::Settings, "Settings"),
@@ -915,6 +1634,8 @@ impl NoirApp {
             let title = match self.tab {
                 Tab::Home => "Home",
                 Tab::Versions => "Versions",
+                Tab::Mods => "Mods",
+                Tab::Skins => "Skins",
                 Tab::Cosmetics => "Cosmetics",
                 Tab::Servers => "Servers",
                 Tab::Settings => "Settings",
@@ -1043,6 +1764,8 @@ impl NoirApp {
             self.tab = Tab::Versions;
         }
 
+        let mut copy_log = false;
+        let mut open_folder = false;
         if let Some(error) = self.launch_error.clone() {
             ui.add_space(14.0);
             egui::Frame::new()
@@ -1052,62 +1775,91 @@ impl NoirApp {
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(error).size(13.0).color(RED));
+                    ui.label(RichText::new("Minecraft did not start").strong().size(15.0).color(RED));
+                    ui.label(RichText::new(error).size(13.0).color(TEXT));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("What to try").strong().size(12.5).color(TEXT));
+                    for tip in launch_error_tips(&self.prefs.version) {
+                        ui.label(RichText::new(format!("- {tip}")).size(12.5).color(MUTED));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if small_button(ui, "Copy log") {
+                            copy_log = true;
+                        }
+                        if small_button(ui, "Open game folder") {
+                            open_folder = true;
+                        }
+                    });
                 });
+        }
+        if copy_log {
+            let mut text = self.launch_log.join("\n");
+            if let Some(error) = &self.launch_error {
+                if !text.contains(error.as_str()) {
+                    text.push_str(&format!("\nError: {error}"));
+                }
+            }
+            ui.ctx().copy_text(text);
+        }
+        if open_folder {
+            open_path(&config::instance_dir(&self.prefs.version));
         }
 
         ui.add_space(14.0);
-        let mut clear = false;
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_label(ui, "LAUNCH LOG");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !self.launching && !self.game_running && !self.launch_log.is_empty() {
-                        if small_button(ui, "Clear") {
-                            clear = true;
-                        }
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(INPUT_BG)
-                .corner_radius(12)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .max_height(150.0)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            if self.launch_log.is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "Ready. Press PLAY to install the game files and start Minecraft.",
-                                    )
-                                    .size(12.5)
-                                    .color(MUTED),
-                                );
-                            } else {
-                                for line in &self.launch_log {
-                                    let color = if line.starts_with("Error:") {
-                                        RED
-                                    } else if line.starts_with("Warning:") {
-                                        AMBER
-                                    } else {
-                                        TEXT
-                                    };
-                                    ui.label(RichText::new(line).monospace().size(12.5).color(color));
-                                }
+        if self.prefs.show_log || self.launching || self.game_running {
+            let mut clear = false;
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    section_label(ui, "LAUNCH LOG");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.launching && !self.game_running && !self.launch_log.is_empty() {
+                            if small_button(ui, "Clear") {
+                                clear = true;
                             }
-                        });
+                        }
+                    });
                 });
-        });
-        if clear {
-            self.launch_log.clear();
-            self.launch_error = None;
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(INPUT_BG)
+                    .corner_radius(12)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.launch_log.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Ready. Press PLAY to install the game files and start Minecraft.",
+                                        )
+                                        .size(12.5)
+                                        .color(MUTED),
+                                    );
+                                } else {
+                                    for line in &self.launch_log {
+                                        let color = if line.starts_with("Error:") {
+                                            RED
+                                        } else if line.starts_with("Warning:") {
+                                            AMBER
+                                        } else {
+                                            TEXT
+                                        };
+                                        ui.label(RichText::new(line).monospace().size(12.5).color(color));
+                                    }
+                                }
+                            });
+                    });
+            });
+            if clear {
+                self.launch_log.clear();
+                self.launch_error = None;
+            }
         }
     }
 
@@ -1552,8 +2304,25 @@ impl NoirApp {
         heading(
             ui,
             "Servers",
-            "Minecraft servers on your Noir account. Start, stop and create servers in the web panel.",
+            "Hosted servers on your Noir account, or a Minecraft server that runs on this PC.",
         );
+
+        ui.horizontal(|ui| {
+            if chip_button(ui, "Noir hosted", self.servers_view == ServersView::Hosted) {
+                self.servers_view = ServersView::Hosted;
+            }
+            ui.add_space(2.0);
+            if chip_button(ui, "This PC (local)", self.servers_view == ServersView::Local) {
+                self.servers_view = ServersView::Local;
+                self.local_servers = server::list_local_servers();
+            }
+        });
+        ui.add_space(14.0);
+
+        if self.servers_view == ServersView::Local {
+            self.local_servers_page(ui, ctx);
+            return;
+        }
 
         if self.account.is_none() {
             if empty_state(
@@ -1647,6 +2416,1336 @@ impl NoirApp {
     }
 
     // -----------------------------------------------------------------------
+    // Mods page
+    // -----------------------------------------------------------------------
+
+    fn sync_installed_mods(&mut self) {
+        let dir = config::instance_dir(&self.prefs.version);
+        match mods::installed_mods(&dir) {
+            Ok(list) => {
+                self.mods_installed = list;
+                self.mods_installed_error = None;
+            }
+            Err(error) => self.mods_installed_error = Some(err_text(error)),
+        }
+    }
+
+    fn mods_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        heading(
+            ui,
+            "Mods",
+            "Browse Modrinth for Fabric mods, manage the mods in your instance, and save mod profiles.",
+        );
+        self.sync_installed_mods();
+
+        ui.horizontal(|ui| {
+            if chip_button(ui, "Browse Modrinth", self.mods_tab == ModsTab::Browse) {
+                self.mods_tab = ModsTab::Browse;
+            }
+            ui.add_space(2.0);
+            let installed_label = format!("Installed ({})", self.mods_installed.len());
+            if chip_button(ui, &installed_label, self.mods_tab == ModsTab::Installed) {
+                self.mods_tab = ModsTab::Installed;
+            }
+            ui.add_space(2.0);
+            if chip_button(ui, "Profiles", self.mods_tab == ModsTab::Profiles) {
+                self.mods_tab = ModsTab::Profiles;
+            }
+        });
+        ui.add_space(12.0);
+
+        if let Some((message, is_error)) = self.mod_message.clone() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(message)
+                        .size(13.0)
+                        .color(if is_error { RED } else { GREEN }),
+                );
+            });
+            ui.add_space(10.0);
+        }
+        if let Some(busy) = self.mod_installing.clone() {
+            loading(ui, &format!("Working on {busy}..."));
+            ui.add_space(10.0);
+        }
+
+        match self.mods_tab {
+            ModsTab::Browse => self.mods_browse(ui, ctx),
+            ModsTab::Installed => self.mods_installed_tab(ui, ctx),
+            ModsTab::Profiles => self.mods_profiles_tab(ui, ctx),
+        }
+    }
+
+    fn mods_browse(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut do_search = false;
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.mod_search)
+                        .hint_text("Search Modrinth, for example sodium")
+                        .desired_width(240.0),
+                );
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_search = true;
+                }
+                egui::ComboBox::from_id_salt("mod_category")
+                    .selected_text(if self.mod_category == "all" {
+                        "All categories".to_owned()
+                    } else {
+                        self.mod_category.clone()
+                    })
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for category in mods::MOD_CATEGORIES {
+                            let label = if *category == "all" {
+                                "All categories"
+                            } else {
+                                category
+                            };
+                            ui.selectable_value(&mut self.mod_category, (*category).to_owned(), label);
+                        }
+                    });
+                let sort_label = mods::MOD_SORTS
+                    .iter()
+                    .find(|(key, _)| *key == self.mod_sort)
+                    .map(|(_, label)| *label)
+                    .unwrap_or("Relevance");
+                egui::ComboBox::from_id_salt("mod_sort")
+                    .selected_text(format!("Sort: {sort_label}"))
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for (key, label) in mods::MOD_SORTS {
+                            ui.selectable_value(&mut self.mod_sort, (*key).to_owned(), *label);
+                        }
+                    });
+                if primary_button_enabled(ui, "Search", !self.mod_searching) {
+                    do_search = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Shows Fabric mods for Minecraft {}. Mods install into the instance of your selected version.",
+                    self.prefs.version
+                ))
+                .size(12.0)
+                .color(MUTED),
+            );
+        });
+        if do_search {
+            self.start_mod_search(ctx);
+        }
+        ui.add_space(12.0);
+
+        if self.mod_searching && self.mod_results.is_empty() {
+            loading(ui, "Searching Modrinth...");
+            return;
+        }
+        if let Some(error) = self.mod_results_error.clone() {
+            let mut retry = false;
+            card(ui, |ui| {
+                ui.label(RichText::new("Could not search Modrinth").strong().color(RED));
+                ui.label(RichText::new(error).size(13.0).color(MUTED));
+                ui.add_space(6.0);
+                if secondary_button(ui, "Try again") {
+                    retry = true;
+                }
+            });
+            if retry {
+                self.start_mod_search(ctx);
+            }
+            return;
+        }
+        if self.mod_results.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("No mods found. Change the search words, category, or sort.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+
+        let mut open_project: Option<String> = None;
+        let mut install_latest: Option<(String, String)> = None;
+        let mut install_version: Option<(String, String, String, ProjectVersion)> = None;
+        let mut open_modrinth: Option<String> = None;
+        let busy_install = self.mod_install_rx.is_some();
+        let installing = self.mod_installing.clone();
+        for hit in &self.mod_results {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&hit.title).size(17.0).strong().color(TEXT));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {} downloads",
+                                hit.slug,
+                                hit.author,
+                                format_count(hit.downloads)
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_button(ui, "Modrinth page") {
+                            open_modrinth = Some(hit.slug.clone());
+                        }
+                        if primary_button_enabled(ui, "Install latest", !busy_install) {
+                            install_latest = Some((hit.slug.clone(), hit.title.clone()));
+                        }
+                        let label = if self.open_project.as_deref() == Some(hit.project_id.as_str()) {
+                            "Hide versions"
+                        } else {
+                            "Versions"
+                        };
+                        if secondary_button(ui, label) {
+                            open_project = Some(hit.project_id.clone());
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(truncate(&hit.description, 190)).size(12.5).color(TEXT));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for category in hit.categories.iter().take(5) {
+                        pill(ui, &category.to_uppercase(), ACCENT_HOVER);
+                    }
+                    if let Some(latest) = hit.versions.first() {
+                        ui.label(
+                            RichText::new(format!("Newest game version: {latest}"))
+                                .size(11.5)
+                                .color(MUTED),
+                        );
+                    }
+                });
+                if self.open_project.as_deref() == Some(hit.project_id.as_str()) {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(INPUT_BG)
+                        .corner_radius(12)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if self.mod_versions_loading {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.label(
+                                        RichText::new("Loading versions for your Minecraft version...")
+                                            .size(12.5)
+                                            .color(MUTED),
+                                    );
+                                });
+                            } else if let Some(error) = self.mod_versions_error.clone() {
+                                ui.label(RichText::new(error).size(12.5).color(RED));
+                            } else if self.mod_versions.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "No Fabric build is available for Minecraft {} yet.",
+                                        self.prefs.version
+                                    ))
+                                    .size(12.5)
+                                    .color(MUTED),
+                                );
+                            } else {
+                                for version in &self.mod_versions {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  {}",
+                                                    version.version_number, version.name
+                                                ))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(TEXT),
+                                            );
+                                            let date = version
+                                                .date_published
+                                                .get(..10)
+                                                .unwrap_or(&version.date_published);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {} · {} · {}",
+                                                    if version.version_type.is_empty() {
+                                                        "release"
+                                                    } else {
+                                                        version.version_type.as_str()
+                                                    },
+                                                    format_count(version.downloads),
+                                                    date,
+                                                    version
+                                                        .game_versions
+                                                        .iter()
+                                                        .take(3)
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                ))
+                                                .size(11.5)
+                                                .color(MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let this_one = installing.as_deref()
+                                                == Some(
+                                                    format!(
+                                                        "{} {}",
+                                                        hit.title, version.version_number
+                                                    )
+                                                    .as_str(),
+                                                );
+                                            let label = if this_one { "Installing..." } else { "Install" };
+                                            if primary_button_enabled(ui, label, !busy_install) {
+                                                install_version = Some((
+                                                    hit.project_id.clone(),
+                                                    hit.slug.clone(),
+                                                    hit.title.clone(),
+                                                    version.clone(),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        });
+                }
+            });
+            ui.add_space(10.0);
+        }
+        if let Some(url) = open_modrinth {
+            api::open_browser(&format!("https://modrinth.com/mod/{url}"));
+        }
+        if let Some(project) = open_project {
+            self.open_mod_project(ctx, &project);
+        }
+        if let Some((slug, title)) = install_latest {
+            self.install_latest_mod(ctx, slug, title);
+        }
+        if let Some((project_id, slug, title, version)) = install_version {
+            self.install_mod(ctx, project_id, slug, title, version);
+        }
+    }
+
+    fn mods_installed_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let instance = config::instance_dir(&self.prefs.version);
+        let mut toggle: Option<(String, bool)> = None;
+        let mut remove: Option<String> = None;
+        let mut add_local = false;
+        let mut update_all = false;
+
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    section_label(ui, "INSTANCE MODS");
+                    ui.label(
+                        RichText::new(format!(
+                            "Minecraft {} · {}",
+                            self.prefs.version,
+                            instance.display()
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Update from Modrinth") {
+                        update_all = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mod_local_path)
+                        .hint_text("Path to a .jar file, for example C:\\Downloads\\mod.jar")
+                        .desired_width(360.0),
+                );
+                if secondary_button(ui, "Add own mod") {
+                    add_local = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Enable, disable, add, or remove mods for this Minecraft version. Disabled mods are renamed to .jar.disabled.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(12.0);
+
+        if let Some(error) = self.mods_installed_error.clone() {
+            card(ui, |ui| {
+                ui.label(RichText::new(error).size(13.0).color(RED));
+            });
+            return;
+        }
+        if self.mods_installed.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "No mods in this instance yet. Press PLAY with Fabric on to install the FPS mods, or browse Modrinth.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+            });
+        } else {
+            for item in &self.mods_installed {
+                let bundled = item.filename == mods::BUNDLED_MOD_FILENAME;
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&item.title)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(if item.enabled { TEXT } else { MUTED }),
+                                );
+                                pill(
+                                    ui,
+                                    if item.enabled { "ENABLED" } else { "DISABLED" },
+                                    if item.enabled { GREEN } else { MUTED },
+                                );
+                                if !item.version_number.is_empty() {
+                                    pill(ui, &item.version_number, ACCENT_HOVER);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} KB",
+                                    item.filename,
+                                    item.size / 1024
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !bundled && small_button(ui, "Remove") {
+                                remove = Some(item.filename.clone());
+                            }
+                            let label = if item.enabled { "Disable" } else { "Enable" };
+                            if small_button(ui, label) {
+                                toggle = Some((item.filename.clone(), !item.enabled));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        }
+
+        if add_local {
+            let path = PathBuf::from(self.mod_local_path.trim());
+            if path.as_os_str().is_empty() {
+                self.mod_message = Some(("Enter the path of a .jar file first.".to_owned(), true));
+            } else {
+                match mods::add_local_mod(&instance, &path) {
+                    Ok(item) => {
+                        self.mod_message =
+                            Some((format!("Added {} to the instance.", item.filename), false));
+                        self.mod_local_path.clear();
+                    }
+                    Err(error) => self.mod_message = Some((err_text(error), true)),
+                }
+            }
+        }
+        if update_all {
+            self.update_mods_now(ctx);
+        }
+        if let Some((filename, enabled)) = toggle {
+            match mods::set_mod_enabled(&instance, &filename, enabled) {
+                Ok(()) => {
+                    self.mod_message = Some((
+                        format!(
+                            "{} {}.",
+                            filename,
+                            if enabled { "enabled" } else { "disabled" }
+                        ),
+                        false,
+                    ))
+                }
+                Err(error) => self.mod_message = Some((err_text(error), true)),
+            }
+        }
+        if let Some(filename) = remove {
+            match mods::remove_mod(&instance, &filename) {
+                Ok(()) => self.mod_message = Some((format!("Removed {filename}."), false)),
+                Err(error) => self.mod_message = Some((err_text(error), true)),
+            }
+        }
+    }
+
+    fn mods_profiles_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let instance = config::instance_dir(&self.prefs.version);
+        let mut save_profile = false;
+        let mut import_code = false;
+        let mut apply: Option<String> = None;
+        let mut delete: Option<String> = None;
+        let mut copied: Option<String> = None;
+
+        card(ui, |ui| {
+            section_label(ui, "SAVE CURRENT MOD SET AS PROFILE");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.profile_name)
+                        .hint_text("Profile name, for example PvP")
+                        .desired_width(260.0),
+                );
+                if primary_button(ui, "Save profile") {
+                    save_profile = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "A profile remembers which mods are turned off in this instance. Apply it later to switch sets in one click.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_label(ui, "IMPORT A SHARED PROFILE CODE");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.profile_code_in)
+                        .hint_text("noir1:...")
+                        .desired_width(360.0),
+                );
+                if secondary_button(ui, "Import") {
+                    import_code = true;
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        if self.profiles.profiles.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "No mod profiles yet. Create one from the mods that are on right now.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+            });
+        } else {
+            for profile in &self.profiles.profiles {
+                let active = self.profiles.active.as_deref() == Some(profile.name.as_str());
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&profile.name).size(15.5).strong().color(TEXT));
+                                if active {
+                                    pill(ui, "ACTIVE", GREEN);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!("{} mod(s) turned off", profile.disabled.len()))
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if small_button(ui, "Delete") {
+                                delete = Some(profile.name.clone());
+                            }
+                            if small_button(ui, "Copy code") {
+                                copied = Some(profile.name.clone());
+                            }
+                            if primary_button(ui, "Apply") {
+                                apply = Some(profile.name.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        }
+
+        if save_profile {
+            let name = self.profile_name.trim().to_owned();
+            let disabled: Vec<String> = self
+                .mods_installed
+                .iter()
+                .filter(|item| !item.enabled)
+                .map(|item| item.filename.clone())
+                .collect();
+            match mods::create_profile(&mut self.profiles, &name, disabled) {
+                Ok(()) => match mods::save_profiles(&self.profiles) {
+                    Ok(()) => {
+                        self.mod_message = Some((format!("Saved profile `{name}`."), false));
+                        self.profile_name.clear();
+                    }
+                    Err(error) => self.mod_message = Some((err_text(error), true)),
+                },
+                Err(error) => self.mod_message = Some((error.to_string(), true)),
+            }
+        }
+        if import_code {
+            match mods::import_profile_code(&self.profile_code_in) {
+                Ok(profile) => {
+                    let disabled = profile.disabled.clone();
+                    let name = profile.name.clone();
+                    match mods::create_profile(&mut self.profiles, &name, disabled)
+                        .and_then(|()| mods::save_profiles(&self.profiles))
+                    {
+                        Ok(()) => {
+                            self.mod_message = Some((format!("Imported profile `{name}`."), false));
+                            self.profile_code_in.clear();
+                        }
+                        Err(error) => self.mod_message = Some((err_text(error), true)),
+                    }
+                }
+                Err(error) => self.mod_message = Some((err_text(error), true)),
+            }
+        }
+        if let Some(name) = apply {
+            match mods::apply_profile(&instance, &mut self.profiles, &name) {
+                Ok(changed) => {
+                    let saved = mods::save_profiles(&self.profiles);
+                    self.mod_message = Some((
+                        format!("Applied `{name}`: {changed} mod file(s) changed."),
+                        saved.is_err(),
+                    ));
+                }
+                Err(error) => self.mod_message = Some((err_text(error), true)),
+            }
+        }
+        if let Some(name) = copied {
+            if let Some(profile) = self.profiles.profiles.iter().find(|p| p.name == name) {
+                ctx.copy_text(mods::export_profile_code(profile));
+                self.mod_message = Some((
+                    format!("Copied the share code for `{name}` to the clipboard."),
+                    false,
+                ));
+            }
+        }
+        if let Some(name) = delete {
+            mods::delete_profile(&mut self.profiles, &name);
+            match mods::save_profiles(&self.profiles) {
+                Ok(()) => self.mod_message = Some((format!("Deleted profile `{name}`."), false)),
+                Err(error) => self.mod_message = Some((err_text(error), true)),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Skins page
+    // -----------------------------------------------------------------------
+
+    fn sync_skin_preview(&mut self) {
+        if self.skin_preview_id.is_none() {
+            self.skin_preview_id = self
+                .skin_library
+                .active
+                .clone()
+                .or_else(|| self.skin_library.skins.first().map(|skin| skin.id.clone()));
+            self.skin_texture = None;
+        }
+        let Some(id) = self.skin_preview_id.clone() else {
+            self.skin_texture = None;
+            return;
+        };
+        let Some(entry) = self.skin_library.skins.iter().find(|skin| skin.id == id) else {
+            self.skin_preview_id = self.skin_library.skins.first().map(|skin| skin.id.clone());
+            self.skin_texture = None;
+            return;
+        };
+        if self.skin_texture.is_none() {
+            self.skin_texture = skins::load_texture(entry).ok();
+        }
+    }
+
+    fn skins_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        heading(
+            ui,
+            "Skins",
+            "Save skins, preview them, and change your Minecraft skin or cape.",
+        );
+        self.sync_skin_preview();
+        let mut add_by_player = false;
+        let mut add_by_file = false;
+
+        card(ui, |ui| {
+            section_label(ui, "ADD SKIN BY PLAYER NAME");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.skin_player_input)
+                        .hint_text("Minecraft player name")
+                        .desired_width(180.0)
+                        .char_limit(16),
+                );
+                model_combo(ui, "skin_model_player", &mut self.skin_model);
+                if primary_button_enabled(ui, "Add skin", !self.skin_busy) {
+                    add_by_player = true;
+                }
+            });
+            ui.label(
+                RichText::new("Downloads that player's current skin from Mojang and saves it here.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        });
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            section_label(ui, "ADD SKIN FROM A PNG FILE");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.skin_file_path)
+                        .hint_text("Path to a 64x64 skin PNG")
+                        .desired_width(280.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.skin_name_input)
+                        .hint_text("Name (optional)")
+                        .desired_width(130.0),
+                );
+                model_combo(ui, "skin_model_file", &mut self.skin_model);
+                if secondary_button(ui, "Add file") {
+                    add_by_file = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Classic is the normal 4-pixel arm model. Slim is the 3-pixel arm model. Auto uses the PNG source.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        });
+        if self.skin_busy {
+            ui.add_space(10.0);
+            loading(ui, "Working on the skin...");
+        }
+        if let Some((message, is_error)) = self.skin_message.clone() {
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(message)
+                        .size(13.0)
+                        .color(if is_error { RED } else { GREEN }),
+                );
+            });
+        }
+        ui.add_space(12.0);
+
+        let mut select: Option<String> = None;
+        let mut set_active: Option<String> = None;
+        let mut apply_skin: Option<String> = None;
+        let mut delete_skin: Option<String> = None;
+        let selected = self.skin_preview_id.clone();
+        card(ui, |ui| {
+            section_label(ui, "SKIN LIBRARY");
+            ui.add_space(6.0);
+            if self.skin_library.skins.is_empty() {
+                ui.label(
+                    RichText::new("No skins saved yet. Add one by player name or from a PNG file above.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    let is_slim = selected
+                        .as_deref()
+                        .and_then(|id| self.skin_library.skins.iter().find(|skin| skin.id == id))
+                        .map(|skin| skin.model == "slim")
+                        .unwrap_or(false);
+                    if let Some(texture) = &self.skin_texture {
+                        egui::Frame::new()
+                            .fill(INPUT_BG)
+                            .corner_radius(12)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                paint_skin_body(ui, texture, 176.0, is_slim);
+                            });
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(100.0, 176.0), Sense::hover());
+                        ui.painter().rect_filled(rect, CornerRadius::same(12), INPUT_BG);
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "No preview",
+                            FontId::proportional(12.0),
+                            MUTED,
+                        );
+                    }
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        if let Some(entry) = selected
+                            .as_deref()
+                            .and_then(|id| self.skin_library.skins.iter().find(|skin| skin.id == id))
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&entry.name).size(20.0).strong().color(TEXT));
+                                pill(ui, &entry.model.to_uppercase(), ACCENT_HOVER);
+                                if self.skin_library.active.as_deref() == Some(entry.id.as_str()) {
+                                    pill(ui, "ACTIVE", GREEN);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!("Saved as {} · {}", entry.id, entry.source))
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, "Apply to Minecraft account") {
+                                    apply_skin = Some(entry.id.clone());
+                                }
+                                if secondary_button(ui, "Set active") {
+                                    set_active = Some(entry.id.clone());
+                                }
+                                if secondary_button(ui, "Delete") {
+                                    delete_skin = Some(entry.id.clone());
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Apply uploads the skin to the Minecraft account in NOIR_MC_ACCESS_TOKEN. Offline accounts cannot change the online skin.",
+                                )
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                for entry in &self.skin_library.skins {
+                    let is_selected = selected.as_deref() == Some(entry.id.as_str());
+                    ui.horizontal(|ui| {
+                        let label = format!("{}  [{}]  {}", entry.name, entry.model, entry.source);
+                        if ui
+                            .selectable_label(
+                                is_selected,
+                                RichText::new(label)
+                                    .size(13.0)
+                                    .color(if is_selected { TEXT } else { MUTED }),
+                            )
+                            .clicked()
+                        {
+                            select = Some(entry.id.clone());
+                        }
+                        if self.skin_library.active.as_deref() == Some(entry.id.as_str()) {
+                            pill(ui, "ACTIVE", GREEN);
+                        }
+                    });
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        let has_token = skins::token_from_env().ok().flatten().is_some();
+        let mut refresh_capes = false;
+        let mut equip_cape: Option<Option<String>> = None;
+        card(ui, |ui| {
+            section_label(ui, "CAPES");
+            ui.add_space(4.0);
+            if !has_token {
+                ui.label(
+                    RichText::new(
+                        "Capes need a real Minecraft account. Set NOIR_MC_ACCESS_TOKEN and NOIR_MC_UUID, then open this page again.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Capes owned by your Minecraft account:")
+                            .size(13.0)
+                            .color(TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, "Refresh") {
+                            refresh_capes = true;
+                        }
+                    });
+                });
+                if self.capes_loading {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(RichText::new("Loading capes...").size(12.5).color(MUTED));
+                    });
+                }
+                if let Some(error) = self.capes_error.clone() {
+                    ui.label(RichText::new(error).size(12.5).color(RED));
+                }
+                if let Some((message, is_error)) = self.capes_message.clone() {
+                    ui.label(
+                        RichText::new(message)
+                            .size(12.5)
+                            .color(if is_error { RED } else { GREEN }),
+                    );
+                }
+                if self.capes_loaded && self.capes.is_empty() && self.capes_error.is_none() {
+                    ui.label(RichText::new("This account has no capes.").size(13.0).color(MUTED));
+                }
+                let any_active = self
+                    .capes
+                    .iter()
+                    .any(|cape| cape.state.eq_ignore_ascii_case("ACTIVE"));
+                for cape in &self.capes {
+                    let active = cape.state.eq_ignore_ascii_case("ACTIVE");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&cape.name).size(13.5).strong().color(TEXT));
+                        if !cape.alias.is_empty() {
+                            ui.label(RichText::new(format!("({})", cape.alias)).size(12.0).color(MUTED));
+                        }
+                        pill(ui, if active { "EQUIPPED" } else { "OWNED" }, if active { GREEN } else { MUTED });
+                        if !active && small_button(ui, "Equip") {
+                            equip_cape = Some(Some(cape.id.clone()));
+                        }
+                    });
+                }
+                if any_active && small_button(ui, "Remove cape") {
+                    equip_cape = Some(None);
+                }
+            }
+        });
+
+        if let Some(id) = select {
+            self.skin_preview_id = Some(id);
+            self.skin_texture = None;
+        }
+        if let Some(id) = set_active {
+            match skins::set_active(&mut self.skin_library, &id) {
+                Ok(()) => self.skin_message = Some((format!("Active skin is now `{id}`."), false)),
+                Err(error) => self.skin_message = Some((err_text(error), true)),
+            }
+        }
+        if let Some(id) = delete_skin {
+            let mut library = self.skin_library.clone();
+            match skins::remove_skin(&mut library, &id) {
+                Ok(()) => {
+                    self.skin_library = library;
+                    self.skin_message =
+                        Some(("Skin removed from the library.".to_owned(), false));
+                    if self.skin_preview_id.as_deref() == Some(id.as_str()) {
+                        self.skin_preview_id = None;
+                        self.skin_texture = None;
+                    }
+                }
+                Err(error) => self.skin_message = Some((err_text(error), true)),
+            }
+        }
+        if let Some(id) = apply_skin {
+            self.spawn_skin_job(ctx, move || {
+                let library = skins::load_library();
+                let entry = library
+                    .skins
+                    .iter()
+                    .find(|skin| skin.id == id)
+                    .cloned()
+                    .ok_or_else(|| "That skin is no longer in the library.".to_owned())?;
+                let client = config::build_http_client(Duration::from_secs(60)).map_err(err_text)?;
+                skins::apply_skin(&client, &entry).map_err(err_text)
+            });
+        }
+        if add_by_player {
+            let username = self.skin_player_input.trim().to_owned();
+            let model = self.skin_model.clone();
+            if username.is_empty() {
+                self.skin_message = Some(("Enter a player name first.".to_owned(), true));
+            } else {
+                self.spawn_skin_job(ctx, move || {
+                    let mut library = skins::load_library();
+                    let client = config::build_http_client(Duration::from_secs(30)).map_err(err_text)?;
+                    let entry = skins::fetch_skin_by_name(&client, &mut library, &username, &model)
+                        .map_err(err_text)?;
+                    Ok(format!(
+                        "Saved skin `{}` ({}) from {}.",
+                        entry.name, entry.model, entry.source
+                    ))
+                });
+            }
+        }
+        if add_by_file {
+            let path = PathBuf::from(self.skin_file_path.trim());
+            let name = self.skin_name_input.trim().to_owned();
+            let model = self.skin_model.clone();
+            if path.as_os_str().is_empty() {
+                self.skin_message = Some(("Enter the path of a PNG file first.".to_owned(), true));
+            } else {
+                self.spawn_skin_job(ctx, move || {
+                    let mut library = skins::load_library();
+                    let entry = skins::add_skin_from_file(
+                        &mut library,
+                        &path,
+                        if name.is_empty() { None } else { Some(name.as_str()) },
+                        &model,
+                    )
+                    .map_err(err_text)?;
+                    Ok(format!(
+                        "Saved skin `{}` ({}) as {}.",
+                        entry.name, entry.model, entry.id
+                    ))
+                });
+            }
+        }
+        if refresh_capes {
+            self.fetch_capes(ctx, None);
+        }
+        if let Some(action) = equip_cape {
+            self.fetch_capes(ctx, Some(action));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Local servers page (This PC)
+    // -----------------------------------------------------------------------
+
+    fn local_servers_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut create = false;
+        card(ui, |ui| {
+            section_label(ui, "CREATE A SERVER ON THIS PC");
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Name").size(13.0).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.local_form.name)
+                        .hint_text("Friday Night")
+                        .desired_width(140.0),
+                );
+                ui.label(RichText::new("Version").size(13.0).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.local_form.version).desired_width(84.0));
+                ui.label(RichText::new("Port").size(13.0).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.local_form.port).desired_width(60.0));
+                ui.label(RichText::new("Memory").size(13.0).color(MUTED));
+                egui::ComboBox::from_id_salt("local_memory")
+                    .selected_text(self.local_form.memory.clone())
+                    .width(66.0)
+                    .show_ui(ui, |ui| {
+                        for option in ["1G", "2G", "3G", "4G", "6G", "8G"] {
+                            ui.selectable_value(&mut self.local_form.memory, option.to_owned(), option);
+                        }
+                    });
+                ui.label(RichText::new("Slots").size(13.0).color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.local_form.slots).desired_width(42.0));
+                ui.label(RichText::new("MOTD").size(13.0).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.local_form.motd)
+                        .desired_width(180.0)
+                        .char_limit(59),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut self.local_form.online_mode,
+                    RichText::new("Online mode (only real Minecraft accounts can join)")
+                        .size(12.5)
+                        .color(TEXT),
+                );
+                ui.checkbox(
+                    &mut self.local_form.eula,
+                    RichText::new("I accept the Minecraft EULA").size(12.5).color(TEXT),
+                );
+                if small_link(ui, "Open EULA") {
+                    api::open_browser("https://aka.ms/MinecraftEula");
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if primary_button_enabled(ui, "Create server", !self.local_creating) {
+                    create = true;
+                }
+                if self.local_creating {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(
+                        RichText::new("Downloading the server jar and checking Java...")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "The official Mojang server jar downloads on first create. A server runs while the launcher stays open. Online mode is off by default because offline launcher accounts cannot join online-mode servers.",
+                )
+                .size(11.5)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(12.0);
+        if let Some((message, is_error)) = self.local_message.clone() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(message)
+                        .size(13.0)
+                        .color(if is_error { RED } else { GREEN }),
+                );
+            });
+            ui.add_space(10.0);
+        }
+        if create {
+            self.create_local_server_from_form(ctx);
+        }
+
+        self.local_servers = server::list_local_servers();
+        if self.local_servers.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("No local servers yet. Fill in the form above and press Create server.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+
+        let mut start: Option<LocalServerConfig> = None;
+        let mut stop = false;
+        let mut send_command = false;
+        let mut join: Option<String> = None;
+        let mut delete: Option<String> = None;
+        let mut open_folder: Option<PathBuf> = None;
+        let busy = self.launching || self.game_running;
+        let snapshot: Option<ServerSnapshot> = self.local_process.as_ref().map(|p| p.snapshot());
+        let running_name: Option<String> = self
+            .local_process
+            .as_ref()
+            .filter(|p| p.is_running())
+            .map(|p| p.config.name.clone());
+
+        for cfg in &self.local_servers {
+            let is_running_here = running_name
+                .as_deref()
+                .map(|name| name.eq_ignore_ascii_case(&cfg.name))
+                .unwrap_or(false);
+            let this_proc = self
+                .local_process
+                .as_ref()
+                .map(|p| p.config.name.eq_ignore_ascii_case(&cfg.name))
+                .unwrap_or(false);
+            let deleting = self.local_pending_delete.as_deref() == Some(cfg.name.as_str());
+            let address = format!("127.0.0.1:{}", cfg.port);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&cfg.name).size(17.0).strong().color(TEXT));
+                            if is_running_here {
+                                pill(ui, "RUNNING", GREEN);
+                            } else {
+                                pill(ui, "STOPPED", MUTED);
+                            }
+                            pill(ui, &format!("MINECRAFT {}", cfg.version), ACCENT_HOVER);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&address)
+                                    .monospace()
+                                    .size(13.0)
+                                    .strong()
+                                    .color(CYAN),
+                            );
+                            if small_button(ui, "Copy") {
+                                ui.ctx().copy_text(address.clone());
+                            }
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} slots · {} · {}",
+                                cfg.memory,
+                                cfg.max_players,
+                                if cfg.online_mode { "online mode" } else { "offline friendly" },
+                                cfg.motd
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                        if is_running_here {
+                            if let Some(snap) = &snapshot {
+                                let state = if snap.ready {
+                                    format!("Ready · {} player(s) online", snap.players)
+                                } else {
+                                    "Starting...".to_owned()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{state} · up {}s",
+                                        snap.uptime_secs.unwrap_or(0)
+                                    ))
+                                    .size(12.0)
+                                    .color(GREEN),
+                                );
+                            }
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !this_proc {
+                            let label = if deleting { "Confirm delete" } else { "Delete" };
+                            if small_button(ui, label) {
+                                delete = Some(cfg.name.clone());
+                            }
+                        }
+                        if small_button(ui, "Open folder") {
+                            if let Ok(dir) = server::server_dir(&cfg.name) {
+                                open_folder = Some(dir);
+                            }
+                        }
+                        if is_running_here {
+                            let ready = snapshot.as_ref().is_some_and(|snap| snap.ready);
+                            if primary_button_enabled(ui, "Join", ready && !busy) {
+                                join = Some(address.clone());
+                            }
+                            if secondary_button(ui, "Stop") {
+                                stop = true;
+                            }
+                        } else {
+                            if !this_proc {
+                                let can_start = running_name.is_none() && !self.local_creating;
+                                if primary_button_enabled(ui, "Start", can_start) {
+                                    start = Some(cfg.clone());
+                                }
+                            }
+                        }
+                    });
+                });
+                if this_proc {
+                    if let Some(snap) = &snapshot {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(INPUT_BG)
+                            .corner_radius(12)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .max_height(170.0)
+                                    .auto_shrink([false, false])
+                                    .stick_to_bottom(true)
+                                    .id_salt(("local_log", &cfg.name))
+                                    .show(ui, |ui| {
+                                        if snap.log.is_empty() {
+                                            ui.label(
+                                                RichText::new("No server output yet.")
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                        }
+                                        for line in &snap.log {
+                                            let color = if line.contains("ERROR") || line.contains("Error") {
+                                                RED
+                                            } else if line.starts_with("[Noir]") {
+                                                CYAN
+                                            } else {
+                                                TEXT
+                                            };
+                                            ui.label(RichText::new(line).monospace().size(12.0).color(color));
+                                        }
+                                    });
+                            });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut self.local_console)
+                                .hint_text("Server command, for example list or say hello")
+                                .desired_width(360.0),
+                        );
+                        if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            send_command = true;
+                        }
+                        if secondary_button(ui, "Send") {
+                            send_command = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+        }
+
+        if let Some(dir) = open_folder {
+            open_path(&dir);
+        }
+        if let Some(cfg) = start {
+            let busy_other = self.local_process.as_ref().is_some_and(|p| p.is_running());
+            if busy_other {
+                self.local_message = Some(("Stop the running local server first.".to_owned(), true));
+            } else {
+                self.local_process = None;
+                match LocalServerProcess::new(cfg.clone()) {
+                    Ok(mut process) => match process.start() {
+                        Ok(()) => {
+                            self.local_message = Some((
+                                format!(
+                                    "Started `{}`. It listens on 127.0.0.1:{}. Press Join when it says Ready.",
+                                    cfg.name, cfg.port
+                                ),
+                                false,
+                            ));
+                            self.local_process = Some(process);
+                        }
+                        Err(error) => self.local_message = Some((err_text(error), true)),
+                    },
+                    Err(error) => self.local_message = Some((err_text(error), true)),
+                }
+            }
+        }
+        if stop {
+            if let Some(process) = &mut self.local_process {
+                let name = process.config.name.clone();
+                process.stop();
+                self.local_process = None;
+                self.local_message = Some((format!("Stopped `{name}`."), false));
+            }
+        }
+        if send_command {
+            let command = std::mem::take(&mut self.local_console);
+            if let Some(process) = &self.local_process {
+                if let Err(error) = process.send_command(&command) {
+                    self.local_message = Some((err_text(error), true));
+                }
+            }
+        }
+        if let Some(name) = delete {
+            if self.local_process.is_some() {
+                self.local_message = Some(("Stop this server before deleting it.".to_owned(), true));
+            } else if self.local_pending_delete.as_deref() == Some(name.as_str()) {
+                self.local_pending_delete = None;
+                match server::delete_local_server(&name) {
+                    Ok(()) => {
+                        self.local_message =
+                            Some((format!("Deleted `{name}` and its world."), false));
+                        self.local_servers = server::list_local_servers();
+                    }
+                    Err(error) => self.local_message = Some((err_text(error), true)),
+                }
+            } else {
+                self.local_pending_delete = Some(name.clone());
+                self.local_message = Some((
+                    format!("Press Confirm delete to remove `{name}` and its world for good."),
+                    false,
+                ));
+            }
+        }
+        if let Some(address) = join {
+            self.join_server(&address, ctx);
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Settings page
     // -----------------------------------------------------------------------
 
@@ -1663,6 +3762,7 @@ impl NoirApp {
         let mut do_open_page = false;
         let mut open_url: Option<String> = None;
         let mut do_sync_now = false;
+        let mut do_repair = false;
 
         card(ui, |ui| {
             section_label(ui, "LAUNCHER LINK");
@@ -1774,28 +3874,65 @@ impl NoirApp {
                         .color(TEXT),
                 );
                 ui.add_space(8.0);
-                let fabric = self.prefs.fabric;
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new("Change").size(12.0).color(TEXT),
-                        )
-                        .fill(CARD_HOVER)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(8)
-                        .min_size(Vec2::new(0.0, 24.0)),
+                        egui::Button::new(RichText::new("Change").size(12.0).color(TEXT))
+                            .fill(CARD_HOVER)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(0.0, 24.0)),
                     )
                     .clicked()
                 {
                     open_versions = true;
                 }
-                let _ = fabric;
             });
             ui.label(
                 RichText::new(format!("Loader: {}", loader_label(self.prefs.fabric)))
                     .size(12.0)
                     .color(MUTED),
             );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Window size").color(MUTED).size(13.0));
+                ui.add(egui::DragValue::new(&mut self.prefs.window_width).range(0..=7680).speed(10.0));
+                ui.label(RichText::new("x").color(MUTED).size(13.0));
+                ui.add(egui::DragValue::new(&mut self.prefs.window_height).range(0..=4320).speed(10.0));
+                ui.label(RichText::new("(0 x 0 = game default)").size(11.5).color(MUTED));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("JVM arguments").color(MUTED).size(13.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.prefs.jvm_args)
+                        .hint_text("-XX:+UseG1GC -XX:MaxGCPauseMillis=50")
+                        .desired_width(360.0),
+                );
+            });
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.prefs.mod_auto_update,
+                RichText::new("Check Modrinth for mod updates before launch").size(13.0).color(TEXT),
+            );
+            ui.checkbox(
+                &mut self.prefs.show_log,
+                RichText::new("Show the launch log on Home").size(13.0).color(TEXT),
+            );
+            ui.checkbox(
+                &mut self.prefs.debug_mode,
+                RichText::new("Debug mode (extra log lines and -Dnoir.debug=true)").size(13.0).color(TEXT),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, "Repair game files") {
+                    do_repair = true;
+                }
+                ui.label(
+                    RichText::new("Checks every game file for this version and downloads missing or damaged ones again.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            });
         });
         if open_versions {
             self.tab = Tab::Versions;
@@ -1879,6 +4016,10 @@ impl NoirApp {
             self.cosmetics_error = None;
             self.fetch_cosmetics(ctx);
         }
+        if do_repair {
+            self.repair_game(ctx);
+            self.tab = Tab::Home;
+        }
     }
 }
 
@@ -1924,6 +4065,23 @@ impl NoirApp {
             }
         }
 
+        if self.tab == Tab::Mods
+            && !self.mod_searching
+            && (!self.mod_searched || self.mod_results_version != self.prefs.version)
+        {
+            self.start_mod_search(ctx);
+        }
+        if self.tab == Tab::Skins {
+            self.sync_skin_preview();
+            if !self.capes_loaded
+                && !self.capes_loading
+                && self.capes_error.is_none()
+                && skins::token_from_env().ok().flatten().is_some()
+            {
+                self.fetch_capes(ctx, None);
+            }
+        }
+
         egui::SidePanel::left("sidebar")
             .exact_width(224.0)
             .resizable(false)
@@ -1945,6 +4103,8 @@ impl NoirApp {
                     .show(ui, |ui| match self.tab {
                         Tab::Home => self.play_page(ui, ctx),
                         Tab::Versions => self.versions_page(ui, ctx),
+                        Tab::Mods => self.mods_page(ui, ctx),
+                        Tab::Skins => self.skins_page(ui, ctx),
                         Tab::Cosmetics => self.cosmetics_page(ui, ctx),
                         Tab::Servers => self.servers_page(ui, ctx),
                         Tab::Settings => self.account_page(ui, ctx),
@@ -2060,6 +4220,8 @@ fn draw_logo(ui: &mut egui::Ui) {
 enum NavIcon {
     Home,
     Versions,
+    Mods,
+    Skins,
     Cosmetics,
     Servers,
     Settings,
@@ -2091,6 +4253,33 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, color: Color32, icon: NavIcon
                     egui::StrokeKind::Middle,
                 );
             }
+        }
+        NavIcon::Mods => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(13.0, 13.0)),
+                CornerRadius::same(2),
+                s,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([c + Vec2::new(-6.5, -1.5), c + Vec2::new(6.5, -1.5)], s);
+            painter.line_segment([c + Vec2::new(0.0, -1.5), c + Vec2::new(0.0, 6.5)], s);
+        }
+        NavIcon::Skins => {
+            let pts = vec![
+                c + Vec2::new(-7.0, -7.5),
+                c + Vec2::new(-3.0, -7.5),
+                c + Vec2::new(-2.0, -4.5),
+                c + Vec2::new(2.0, -4.5),
+                c + Vec2::new(3.0, -7.5),
+                c + Vec2::new(7.0, -7.5),
+                c + Vec2::new(8.5, -2.0),
+                c + Vec2::new(5.0, 0.0),
+                c + Vec2::new(5.0, 7.5),
+                c + Vec2::new(-5.0, 7.5),
+                c + Vec2::new(-5.0, 0.0),
+                c + Vec2::new(-8.5, -2.0),
+            ];
+            painter.add(egui::Shape::closed_line(pts, s));
         }
         NavIcon::Cosmetics => {
             let pts = vec![
@@ -2645,6 +4834,140 @@ fn server_card(ui: &mut egui::Ui, server: &ServerInfo, join: &mut Option<String>
 }
 
 // ---------------------------------------------------------------------------
+// Mods, skins, and local server helpers
+// ---------------------------------------------------------------------------
+
+fn model_combo(ui: &mut egui::Ui, id: &str, model: &mut String) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(match model.as_str() {
+            "classic" => "Classic",
+            "slim" => "Slim",
+            _ => "Auto model",
+        })
+        .width(104.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(model, "auto".to_owned(), "Auto model");
+            ui.selectable_value(model, "classic".to_owned(), "Classic");
+            ui.selectable_value(model, "slim".to_owned(), "Slim");
+        });
+}
+
+fn small_link(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .size(12.0)
+                .color(ACCENT_HOVER)
+                .underline(),
+        )
+        .sense(Sense::click()),
+    )
+    .clicked()
+}
+
+fn format_count(value: u64) -> String {
+    if value >= 1_000_000 {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
+    } else if value >= 1_000 {
+        format!("{:.1}k", value as f64 / 1_000.0)
+    } else {
+        value.to_string()
+    }
+}
+
+/// Short hints shown under a launch error, like the error window of a modern launcher.
+fn launch_error_tips(version: &str) -> Vec<String> {
+    let java = minecraft::required_java_for(version);
+    vec![
+        format!(
+            "Make sure Java {java} is installed. Press PLAY again and the launcher will download it, or install Java {java} and set JAVA_HOME."
+        ),
+        "Go to Settings and press Repair game files to check every game file and download missing or damaged ones again.".to_owned(),
+        "Check your internet connection, then press PLAY again.".to_owned(),
+        "Close other heavy programs, or choose a lower Memory value on Home if the computer runs out of memory.".to_owned(),
+        "Use Copy log to share the error with someone who can help.".to_owned(),
+    ]
+}
+
+/// Open a folder in the system file manager.
+fn open_path(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn paint_skin_region(
+    painter: &egui::Painter,
+    texture: &RgbaImage,
+    origin: Pos2,
+    scale: f32,
+    tex_x: u32,
+    tex_y: u32,
+    width: u32,
+    height: u32,
+) {
+    let (tex_w, tex_h) = (texture.width(), texture.height());
+    if tex_x + width > tex_w || tex_y + height > tex_h {
+        return;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let [r, g, b, a] = texture.get_pixel(tex_x + x, tex_y + y).0;
+            if a < 16 {
+                continue;
+            }
+            let rect = Rect::from_min_size(
+                origin + Vec2::new(x as f32 * scale, y as f32 * scale),
+                Vec2::splat(scale + 0.4),
+            );
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(r, g, b, a),
+            );
+        }
+    }
+}
+
+/// Draw a flat, front-facing player preview from a 64x64 (or 64x32) skin texture.
+fn paint_skin_body(ui: &mut egui::Ui, texture: &RgbaImage, height: f32, slim: bool) {
+    let arm_w = if slim { 3u32 } else { 4u32 };
+    let units_w = arm_w * 2 + 8;
+    let scale = height / 32.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(units_w as f32 * scale, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let ox = |units: u32| rect.left() + units as f32 * scale;
+    let oy = |units: u32| rect.top() + units as f32 * scale;
+    // Right arm (left side of the picture).
+    paint_skin_region(&painter, texture, Pos2::new(ox(0), oy(8)), scale, 44, 20, arm_w, 12);
+    paint_skin_region(&painter, texture, Pos2::new(ox(0), oy(8)), scale, 44, 36, arm_w, 12);
+    // Right leg.
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w), oy(20)), scale, 4, 20, 4, 12);
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w), oy(20)), scale, 4, 36, 4, 12);
+    // Body.
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w), oy(8)), scale, 20, 20, 8, 12);
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w), oy(8)), scale, 20, 36, 8, 12);
+    // Left leg.
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w + 4), oy(20)), scale, 20, 52, 4, 12);
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w + 4), oy(20)), scale, 4, 52, 4, 12);
+    // Left arm.
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w + 8), oy(8)), scale, 36, 52, arm_w, 12);
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w + 8), oy(8)), scale, 52, 52, arm_w, 12);
+    // Head.
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w), oy(0)), scale, 8, 8, 8, 8);
+    paint_skin_region(&painter, texture, Pos2::new(ox(arm_w), oy(0)), scale, 40, 8, 8, 8);
+}
+
+// ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
 
@@ -2725,6 +5048,12 @@ mod tests {
             api_url: "https://noir.example.com".into(),
             version: "1.8.9".into(),
             fabric: false,
+            jvm_args: "-XX:+UseG1GC".into(),
+            window_width: 1280,
+            window_height: 720,
+            mod_auto_update: false,
+            show_log: false,
+            debug_mode: true,
         };
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
@@ -2734,6 +5063,11 @@ mod tests {
         assert_eq!(empty.memory, "2G");
         assert_eq!(empty.version, config::DEFAULT_MC_VERSION);
         assert!(empty.fabric);
+        assert_eq!(empty.window_width, 0);
+        assert!(empty.mod_auto_update);
+        assert!(empty.show_log);
+        assert!(!empty.debug_mode);
+        assert!(empty.jvm_args.is_empty());
     }
 
     #[test]
@@ -2791,9 +5125,10 @@ mod tests {
 
     fn test_app(tab: Tab, account: Option<Account>) -> NoirApp {
         let prefs = Prefs::default();
-        NoirApp {
+        let mut app = NoirApp {
             tab,
             saved_prefs: prefs.clone(),
+            local_form: LocalForm::new(&prefs.version),
             prefs,
             account,
             launching: false,
@@ -2821,12 +5156,63 @@ mod tests {
             versions_loaded: true,
             versions: Vec::new(),
             versions_error: None,
-        }
+            mods_tab: ModsTab::Browse,
+            mod_search: String::new(),
+            mod_category: "all".to_owned(),
+            mod_sort: "relevance".to_owned(),
+            mod_results: Vec::new(),
+            mod_results_error: None,
+            mod_search_rx: None,
+            mod_searching: false,
+            mod_searched: true,
+            mod_results_version: String::new(),
+            open_project: None,
+            mod_versions: Vec::new(),
+            mod_versions_loading: false,
+            mod_versions_error: None,
+            mod_versions_rx: None,
+            mod_install_rx: None,
+            mod_installing: None,
+            mod_message: None,
+            mods_installed: Vec::new(),
+            mods_installed_error: None,
+            mod_local_path: String::new(),
+            profiles: ModProfiles::default(),
+            profile_name: String::new(),
+            profile_code_in: String::new(),
+            skin_library: SkinLibrary::default(),
+            skin_player_input: String::new(),
+            skin_name_input: String::new(),
+            skin_model: "auto".to_owned(),
+            skin_file_path: String::new(),
+            skin_preview_id: None,
+            skin_texture: None,
+            skin_busy: false,
+            skin_rx: None,
+            skin_message: None,
+            capes: Vec::new(),
+            capes_rx: None,
+            capes_loading: false,
+            capes_error: None,
+            capes_loaded: true,
+            capes_message: None,
+            servers_view: ServersView::Hosted,
+            local_servers: Vec::new(),
+            local_create_rx: None,
+            local_creating: false,
+            local_message: None,
+            local_process: None,
+            local_pending_delete: None,
+            local_console: String::new(),
+        };
+        app.mod_results_version = app.prefs.version.clone();
+        app
     }
 
     fn frame_text(app: &mut NoirApp, ctx: &egui::Context) -> String {
+        // Tall viewport so scrolled pages below the fold are laid out for text checks.
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 720.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 1600.0))),
             ..Default::default()
         };
         let output = ctx.run(input, |ctx| app.ui(ctx));
@@ -2857,6 +5243,8 @@ mod tests {
         for tab in [
             Tab::Home,
             Tab::Versions,
+            Tab::Mods,
+            Tab::Skins,
             Tab::Cosmetics,
             Tab::Servers,
             Tab::Settings,
@@ -2883,20 +5271,61 @@ mod tests {
                     assert!(text.contains("Snapshots"));
                     assert!(text.contains("Java 21 or newer"));
                 }
+                Tab::Mods => {
+                    assert!(text.contains("Browse Modrinth"));
+                    assert!(text.contains("Installed"));
+                    assert!(text.contains("Profiles"));
+                    assert!(text.contains("No mods found"));
+                }
+                Tab::Skins => {
+                    assert!(text.contains("SKIN LIBRARY"));
+                    assert!(text.contains("CAPES"));
+                    assert!(text.contains("Add skin"));
+                    assert!(text.contains("No skins saved yet"));
+                }
                 Tab::Cosmetics => {
                     assert!(text.contains("No account linked"));
                     assert!(text.contains("Go to Settings"));
                 }
                 Tab::Servers => {
                     assert!(text.contains("No account linked"));
+                    assert!(text.contains("This PC (local)"));
                 }
                 Tab::Settings => {
                     assert!(text.contains("Link account"));
                     assert!(text.contains("WEB PANEL URL"));
                     assert!(text.contains("Not linked"));
+                    assert!(text.contains("Repair game files"));
+                    assert!(text.contains("Window size"));
+                    assert!(text.contains("JVM arguments"));
                 }
             }
         }
+    }
+
+    #[test]
+    fn local_servers_view_renders_create_form() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Servers, None);
+        app.servers_view = ServersView::Local;
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("CREATE A SERVER ON THIS PC"));
+        assert!(text.contains("I accept the Minecraft EULA"));
+        assert!(text.contains("Create server"));
+        assert!(text.contains("No local servers yet"));
+    }
+
+    #[test]
+    fn launch_tips_mention_java_repair_and_log() {
+        let tips = launch_error_tips("1.8.9");
+        assert!(tips.iter().any(|tip| tip.contains("Java 8")));
+        assert!(tips.iter().any(|tip| tip.contains("Repair game files")));
+        assert!(tips.iter().any(|tip| tip.contains("Copy log")));
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1500), "1.5k");
+        assert_eq!(format_count(2_300_000), "2.3M");
     }
 
     #[test]

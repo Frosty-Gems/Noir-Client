@@ -6,3 +6,5 @@ pub mod config;
 pub mod gui;
 pub mod minecraft;
 pub mod mods;
+pub mod server;
+pub mod skins;

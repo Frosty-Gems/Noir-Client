@@ -19,9 +19,11 @@ path = "src/bin/noir-launcher.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "0.32", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 md-5 = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

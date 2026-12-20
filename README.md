@@ -4,7 +4,7 @@ Noir is a Minecraft Java client stack with three parts. The launcher runs any ve
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Launcher | `launcher/` | Rust desktop app (`noir-launcher`) and CLI (`noir`). Installs Minecraft (any version) and Fabric (when available) from official sources, downloads the FPS mods from Modrinth, installs the Noir mod, and starts the game. |
+| Launcher | `launcher/` | Rust desktop app (`noir-launcher`) and CLI (`noir`). Installs Minecraft (any version) and Fabric (when available) from official sources, browses and manages Modrinth mods, keeps a skin library, hosts a Minecraft server on this PC, downloads the FPS mods, installs the Noir mod, and starts the game. |
 | Game mod | `mod/` | Fabric client mod in Java 21. Adds FPS presets (`K` key), an FPS HUD, and particle cosmetics. |
 | Web service and panel | `api/` | Node 24 TypeScript service with SQLite, plus a static dashboard. Accounts, launcher device linking, cosmetics store, and Minecraft server hosting. |
 
@@ -16,7 +16,7 @@ All code here is original. It does not use Feather Client code, leaked builds, o
 
 **Works and was checked**
 
-- Launcher CLI and desktop app build, and pass 26 unit tests. The launcher lists every Minecraft version from Mojang's manifest and gives each version its own instance folder (`instances/<version>`). It picks the Java the version needs (8, 17, or 21), finds an installed copy, and downloads a private Adoptium Temurin JRE when none is found. Old versions start as vanilla with `-Djava.library.path` and `--server`/`--port`; Fabric + FPS mods are added when Fabric supports the version. Checked on Linux: a real `noir play --version 1.8.9 --vanilla --prepare-only` run downloaded the 1.8.9 files and Temurin JRE 8 automatically, built the old-style command, and skipped mods. Earlier real runs covered 1.21.4 with Fabric (4,041 assets, 79 classpath entries, 10 Modrinth jars plus the Noir mod). The desktop tabs (Home, Versions, Cosmetics, Servers, Settings) are rendered headless in tests, both signed out and with sample data.
+- Launcher CLI and desktop app build, and pass 39 unit tests. The launcher lists every Minecraft version from Mojang's manifest and gives each version its own instance folder (`instances/<version>`). It picks the Java the version needs (8, 17, or 21), finds an installed copy, and downloads a private Adoptium Temurin JRE when none is found. Old versions start as vanilla with `-Djava.library.path` and `--server`/`--port`; Fabric + FPS mods are added when Fabric supports the version. Checked on Linux: a real `noir play --version 1.8.9 --vanilla --prepare-only` run downloaded the 1.8.9 files and Temurin JRE 8 automatically, built the old-style command, and skipped mods. Earlier real runs covered 1.21.4 with Fabric (4,041 assets, 79 classpath entries, 10 Modrinth jars plus the Noir mod). The desktop tabs (Home, Versions, Mods, Skins, Cosmetics, Servers, Settings) are rendered headless in tests, both signed out and with sample data. On Windows on 2026-12-20 the new pieces were checked from the CLI and tests: Modrinth search returned live results, `noir skins add Notch` downloaded the real Mojang skin into the library, `noir host create` downloaded the 1.8.9 server jar, and a real local 1.8.9 server started with Java 8, reached `Done`, answered a `list` console command, and stopped cleanly.
 - A real `noir play` reached Fabric Loader with 69 mods loaded, including `noir-client 0.1.0`, and set the game user. It stopped at window creation because the test machine has no display (GLFW error).
 - Fabric mod builds to `mod/build/libs/noir-client-0.1.0.jar`.
 - API tests pass (7 tests).
@@ -24,9 +24,9 @@ All code here is original. It does not use Feather Client code, leaked builds, o
 
 **Not done or not verified yet**
 
-- **The desktop window was not opened on a display.** The test machine has no display, so the window could not be seen. Compile and headless render tests pass; check the new Feather-style layout, hover states, the hero Play button, and the Versions page on a real computer.
+- **The desktop window was not viewed on a display.** Compile and headless render tests pass, and the window process starts; the layout itself was not seen. Check the sidebar, the hero Play button, Versions, Mods, Skins, Cosmetics, Servers (both tabs), and Settings on screen.
 - **Old versions and snapshots were not launched inside the game.** The 1.8.9 file setup and Java 8 download were checked, but no display was available to reach the game menu. Some very old or snapshot versions may still need small fixes.
-- **Microsoft login is not built.** `noir play` and the desktop app use an offline development account by default, or an access token from `NOIR_MC_ACCESS_TOKEN` + `NOIR_MC_UUID`. An offline account cannot join online-mode servers, including the servers this panel creates. Microsoft device-code login is the main next step for real play.
+- **Microsoft login is not built.** `noir play` and the desktop app use an offline development account by default, or an access token from `NOIR_MC_ACCESS_TOKEN` + `NOIR_MC_UUID`. An offline account cannot join online-mode servers, including the servers this panel creates. Microsoft device-code login is the main next step for real play. Uploading a skin or changing a cape on the Skins page also needs that token pair; the skin library and previews work without it.
 - **Cosmetics are local in v1.** Particle effects show on your own player on your screen. Other players do not see them. There is no cape and no gameplay effect.
 - **In-game visuals were not seen.** The HUD, presets, and particle styles compile and load, but no display was available to look at them in Minecraft.
 - **Server hosting is single-host.** Each server runs as a child process on the machine that runs `api/`, not on a cloud fleet. There are no backups, file manager, scheduler, or console UI yet. Do not expose this panel to untrusted users without OS-level isolation.
@@ -84,6 +84,15 @@ cargo build --release
 ./target/release/noir play --username DevTester          # offline development account
 ./target/release/noir play --version 1.8.9 --vanilla    # any version, vanilla
 ./target/release/noir play --prepare-only --username Dev # download and print the plan only
+./target/release/noir mods search sodium --version 1.21.4 # browse Modrinth
+./target/release/noir mods install sodium --version 1.21.4
+./target/release/noir mods list --version 1.21.4
+./target/release/noir mods update --version 1.21.4
+./target/release/noir skins add Notch --model auto      # skin from Mojang into the library
+./target/release/noir skins add-file skin.png --name Mine
+./target/release/noir skins list
+./target/release/noir host create "Friday Night" --version 1.21.4 --eula  # server on this PC
+./target/release/noir host list
 ./target/release/noir login                             # link via the web account page
 ./target/release/noir cosmetics                         # write the mod's cosmetic config
 ./target/release/noir servers                           # list hosted servers
@@ -94,11 +103,13 @@ cargo build --release
 
 The layout follows modern launchers such as Feather: a slim sidebar, a top bar with the account chip, a Home hero with the big **PLAY** button, and a full version browser.
 
-- **Home**: a hero banner with the selected version, loader, and the big **PLAY** button. Below it: the game version card (with a **Fabric + FPS mods** switch and **Choose version**), an optional server address, username, memory, and the launch log. **PLAY** syncs the equipped cosmetic when linked, installs the files for the chosen version, and starts Minecraft on a background thread so the window stays responsive.
+- **Home**: a hero banner with the selected version, loader, and the big **PLAY** button. Below it: the game version card (with a **Fabric + FPS mods** switch and **Choose version**), an optional server address, username, memory, and the launch log. **PLAY** syncs the equipped cosmetic when linked, checks Modrinth for mod updates when enabled, installs the files for the chosen version with the saved JVM arguments and window size, and starts Minecraft on a background thread so the window stays responsive. If a launch fails, an error card lists what to try and offers **Copy log** and **Open game folder**.
 - **Versions**: every Minecraft version from Mojang's manifest (about 900), with filter chips (All, Releases, Snapshots, Old beta, Old alpha) and a search box. Click a version to select it, or press **Play this version**. Each entry shows the type and the Java it needs. Fabric + FPS mods are added when Fabric supports the version; other versions start vanilla.
+- **Mods**: three tabs. **Browse Modrinth**: search Fabric mods for the selected Minecraft version, filter by category, sort, open the version list of a project, and install a version (SHA-512 checked) or the latest build. **Installed**: enable/disable mods (`.jar.disabled`), remove mods, add your own `.jar` file, and press **Update from Modrinth**. **Profiles**: save the current on/off mod set as a named profile, apply a profile in one click, copy a share code (`noir1:...`), or import a code from someone else.
+- **Skins**: a skin library saved in `<noir root>/skins`. Add a skin by Minecraft player name (Mojang profile API) or from a local 64x64/64x32 PNG file, pick Classic, Slim, or Auto, see a 2D front preview drawn from the PNG pixels, set the active skin, and delete skins. **Apply to Minecraft account** uploads the selected skin with `NOIR_MC_ACCESS_TOKEN`. The **Capes** card lists the account's capes and can equip or remove one with the same token.
 - **Cosmetics**: the cosmetics you own, with a preview and the equipped item. Refresh re-reads them from the API. Buy or equip items in the web panel.
-- **Servers**: your hosted servers with status, address (with Copy), and **Join** for online servers. Join fills the server field and starts the game.
-- **Settings**: account link with a device code (opens the browser, the window updates by itself), **Sign out**, web panel URL, the chosen version, and local file paths. The token is never shown in the window.
+- **Servers**: two tabs. **Noir hosted**: your hosted servers with status, address (with Copy), and **Join** for online servers. **This PC (local)**: create a Minecraft server in `<noir root>/local-servers/<name>` with the official Mojang server jar for the chosen version (EULA box, port, RAM, slots, MOTD, online-mode switch), then **Start**, **Stop**, **Join** when it is ready, type console commands, **Open folder**, or delete it (two clicks). The server runs while the launcher is open; offline launcher accounts can join because online mode is off by default.
+- **Settings**: account link with a device code (opens the browser, the window updates by itself), **Sign out**, web panel URL, game settings (version, window size, extra JVM arguments, mod auto-update, show launch log, debug mode, **Repair game files** which checks every file for the version and downloads missing or damaged ones again), and local file paths. The token is never shown in the window.
 - Play works without an account. Cosmetics and Servers need a linked account.
 - Window settings (username, memory, server, API URL, version, Fabric switch) are saved to `~/.noir/launcher.json`. They are not secret.
 
@@ -192,7 +203,7 @@ All JSON. Errors are `{ "error": "code", "message": "text" }`. Web sessions use 
 ## Project layout
 
 ```text
-launcher/        Rust crate: CLI, config, API client, Modrinth, Minecraft/Fabric launch
+launcher/        Rust crate: CLI, config, API client, Modrinth mods, skins, local servers, Minecraft/Fabric launch, egui desktop GUI
   assets/        Embedded Noir mod jar
 mod/             Fabric 1.21.4 client mod (Java)
 api/             Node 24 TypeScript service
@@ -215,4 +226,5 @@ api/             Node 24 TypeScript service
 - `mod`: `./gradlew clean build` (JDK 25) — pass; jar at `mod/build/libs/noir-client-0.1.0.jar`.
 - `api`: `node --test test/api.test.ts` — 7 passed.
 - Browser: registration, demo purchase, equip, launcher code link (with the real Rust binary and `noir cosmetics`), real server create/start/stop/delete.
-- Not checked: the game window itself, live Stripe payments, a remote multi-user deployment.
+- 2026-12-20 (Windows, from the Feather merge): `cargo test` — 39 passed; `cargo check --all-targets` — clean. Real CLI runs: `noir mods search sodium --version 1.21.4` returned live Modrinth hits; `noir skins add Notch` saved the real Mojang skin; `noir host create "Test World" --version 1.8.9 --eula` downloaded the 1.8.9 server jar; a real `LocalServerProcess` start reached `Done (2.420s)`, answered `list` with `There are 0/10 players online`, and stopped cleanly. `cargo build --release` — pass.
+- Not checked: the game window itself, live Stripe payments, a remote multi-user deployment, the new desktop pages on screen, skin upload and capes against a live Minecraft token, and Modrinth install/update against a real account (covered by unit tests and hash-checked code paths only).

@@ -81,6 +81,22 @@ electron-updater, electron-log, fuse.js, markdown-it, jwt-decode, ngx-infinite-s
   `feather-loader.feathermc.com`. Nothing in these files is the client mod itself.
 - Do not reuse Feather names, logos, domains, or fonts. Our launcher is Noir.
 
+## Feature map: Feather launcher vs Noir (Rust)
+
+Every Feather launcher page and what Noir now has in Rust:
+
+| Feather feature | Noir status |
+| --- | --- |
+| Home/Play, version selector, news, partner servers | Home with hero Play, version picker, launch error tips (copy log, open folder). News and partner servers are Feather network services and are not copied. |
+| Skins page (skins tab, add by player name, add PNG file, preview, classic/slim) | Ported: `skins.rs` library in `<noir root>/skins`, add by Mojang player name or PNG file, classic/slim/auto, 2D front preview drawn from the PNG pixels. |
+| Capes tab | Ported with the Mojang account API: list and equip/remove capes when `NOIR_MC_ACCESS_TOKEN` and `NOIR_MC_UUID` are set. |
+| Mods page (Modrinth browse, categories, versions, dependency list, install, manage mods, enable/disable, add own mods, mod profiles, share/import profile codes, auto update) | Ported: `mods.rs` Modrinth search/versions/install with SHA-512 checks, installed list with enable/disable/remove, add local jar, update check via Modrinth hash API, profiles saved in `<noir root>/mod-profiles.json` with share codes (`noir1:` hex). Mod icons and Modrinth's dependency picker are not drawn; Modrinth resolves dependencies itself when browsing. |
+| Player server (create server on this PC, EULA, version, RAM, slots, motd, Java, start/stop, console, player count, open folder, delete) | Ported: `server.rs` uses the official Mojang server jar per version, writes `eula.txt`, `server.properties`, `server.json`, starts/stops Java, pipes console commands, counts players from the log, shows recent output. The CPU/RAM graphs and mod/plugin manager on the server page are not ported. |
+| Settings (RAM, Minecraft path, JVM args, resolution, language, log window mode, auto update, debug mode, build channel, repair game) | Ported: memory, extra JVM args, window size, mod auto-update switch, show/hide launch log, debug mode, Repair game files. Minecraft path stays `<noir root>` via `NOIR_HOME`; language list and beta/dev build channels belong to Feather's update service. |
+| Accounts (Microsoft login, account switcher) | Not built. Noir still uses an offline account or `NOIR_MC_ACCESS_TOKEN` + `NOIR_MC_UUID`. A real Microsoft OAuth app registration is needed. |
+| In-app chat / friends, logs window | Not built. Chat needs a chat backend and protocol; Noir shows the launch log on Home and hides it with a setting. |
+| Updates, telemetry, ads | Not copied. They point at Feather services. |
+
 ## Re-run the extraction
 
 - Jar decompile: `java -jar cfr.jar feather-standalone.jar --outputdir out`

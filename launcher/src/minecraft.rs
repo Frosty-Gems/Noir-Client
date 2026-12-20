@@ -141,6 +141,8 @@ struct AssetIndexRef {
 #[derive(Debug, Deserialize)]
 struct VersionDownloads {
     client: DownloadInfo,
+    #[serde(default)]
+    server: Option<DownloadInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -368,6 +370,8 @@ pub fn prepare(
     auth: &Auth,
     memory: &str,
     server: Option<&str>,
+    extra_jvm_args: &[String],
+    window: Option<(u32, u32)>,
     progress: Option<Progress<'_>>,
 ) -> Result<LaunchPlan> {
     fs::create_dir_all(game_dir)
@@ -658,6 +662,15 @@ pub fn prepare(
         }
     }
 
+    if let Some((width, height)) = window {
+        if width >= 320 && height >= 240 {
+            game_args.push("--width".to_owned());
+            game_args.push(width.to_string());
+            game_args.push("--height".to_owned());
+            game_args.push(height.to_string());
+        }
+    }
+
     let main_class = profile
         .as_ref()
         .map(|profile| profile.main_class.clone())
@@ -666,6 +679,12 @@ pub fn prepare(
     let mut args = Vec::new();
     args.push(format!("-Xmx{memory}"));
     args.extend(jvm_args);
+    for extra in extra_jvm_args {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            args.push(extra.to_owned());
+        }
+    }
     args.push(main_class.clone());
     args.extend(game_args);
 
@@ -991,6 +1010,54 @@ pub fn ensure_java(client: &Client, progress: Option<Progress<'_>>) -> Result<Pa
         Some(java) => Ok(java),
         None => install_java(client, 21, progress),
     }
+}
+
+/// Return an installed Java for `required`, or download a private runtime for it.
+pub fn ensure_java_for(required: u32, client: &Client, progress: Option<Progress<'_>>) -> Result<PathBuf> {
+    match find_java_for(required) {
+        Some(java) => Ok(java),
+        None => install_java(client, required, progress),
+    }
+}
+
+/// Download the official vanilla server jar for `mc_version` to `dest`.
+pub fn fetch_server_jar(
+    client: &Client,
+    mc_version: &str,
+    dest: &Path,
+    progress: Option<Progress<'_>>,
+) -> Result<()> {
+    note(progress, format!("Fetching Minecraft {mc_version} server manifest..."));
+    let manifest: VersionManifest = fetch_json(client, VERSION_MANIFEST_URL)?;
+    let entry = manifest
+        .versions
+        .iter()
+        .find(|version| version.id == mc_version)
+        .with_context(|| format!("Minecraft version {mc_version} was not found in the manifest"))?;
+    let version: VersionJson = fetch_json(client, &entry.url)?;
+    let server = version
+        .downloads
+        .server
+        .as_ref()
+        .with_context(|| format!("Minecraft {mc_version} has no downloadable server"))?;
+    note(progress, format!("Downloading the Minecraft {mc_version} server jar..."));
+    ensure_download(
+        client,
+        &server.url,
+        dest,
+        Checksums {
+            sha1: server.sha1.as_deref(),
+            sha512: None,
+            size: server.size,
+            quick_skip: false,
+        },
+    )?;
+    Ok(())
+}
+
+/// Remove extracted natives so the next `prepare` unpacks them again (repair).
+pub fn clear_natives(game_dir: &Path) {
+    let _ = fs::remove_dir_all(game_dir.join("natives"));
 }
 
 /// Download and unpack a private Java runtime for `major` (8, 17, or 21).
