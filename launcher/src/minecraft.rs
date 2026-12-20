@@ -3,6 +3,7 @@
 //! The launcher never ships Mojang files. It downloads the client, libraries,
 //! natives, assets, and Fabric Loader from their official sources at run time.
 
+use crate::loader::Loader;
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use reqwest::blocking::Client;
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use zip::ZipArchive;
@@ -216,6 +218,7 @@ struct Arguments {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FabricProfile {
+    #[serde(default)]
     id: String,
     main_class: String,
     #[serde(default)]
@@ -364,8 +367,8 @@ pub fn prepare(
     client: &Client,
     game_dir: &Path,
     mc_version: &str,
-    // Fabric Loader version. `None` starts vanilla (no Fabric, no mods).
-    loader_version: Option<&str>,
+    // Mod loader to install: Vanilla, Fabric, Quilt, Forge, or NeoForge.
+    loader: Loader,
     install_mods: bool,
     auth: &Auth,
     memory: &str,
@@ -413,132 +416,107 @@ pub fn prepare(
     let features = HashMap::new();
     let mut classpath: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    // Fabric Loader rejects duplicate classes (for example two ASM versions) on the classpath.
-    // Fabric libraries win, so vanilla copies of the same group:artifact are skipped below.
-    let mut fabric_groups_artifacts: HashSet<String> = HashSet::new();
+    // Loader libraries go first so newer copies (for example ASM) win over vanilla copies.
+    let mut loader_groups_artifacts: HashSet<String> = HashSet::new();
+    let mut overlay: Option<LoaderOverlay> = None;
 
-    // Fabric libraries go first so its newer ASM and Mixin win over older copies.
-    // Versions without a Fabric build start as vanilla instead.
-    let mut profile: Option<FabricProfile> = None;
-    if let Some(loader_version) = loader_version {
-        let fabric_url = format!(
-            "{FABRIC_PROFILE_URL}/{mc_version}/{loader_version}/profile/json"
-        );
-        match fetch_json::<FabricProfile>(client, &fabric_url) {
-            Ok(found) => {
-                for library in &found.libraries {
-                    let relative = maven_path(&library.name)?;
-                    let base = library
-                        .url
-                        .clone()
-                        .filter(|url| !url.trim().is_empty())
-                        .unwrap_or_else(|| FABRIC_MAVEN_URL.to_owned());
-                    let url = maven_download_url(&base, &relative);
-                    let dest = libraries_dir.join(&relative);
-                    ensure_download(client, &url, &dest, Checksums::NONE)
-                        .with_context(|| format!("Could not download Fabric library {}", library.name))?;
-                    if seen.insert(relative) {
-                        classpath.push(dest);
-                    }
-                    if let Some(group_artifact) = maven_group_artifact(&library.name) {
-                        fabric_groups_artifacts.insert(group_artifact);
-                    }
+    match loader {
+        Loader::Vanilla => {}
+        Loader::Fabric => {
+            let fabric_url = format!(
+                "{FABRIC_PROFILE_URL}/{mc_version}/{}/profile/json",
+                crate::config::DEFAULT_FABRIC_LOADER
+            );
+            match fetch_json::<FabricProfile>(client, &fabric_url) {
+                Ok(found) => {
+                    let id = if found.id.trim().is_empty() {
+                        format!(
+                            "noir-{mc_version}-fabric-{}",
+                            crate::config::DEFAULT_FABRIC_LOADER
+                        )
+                    } else {
+                        found.id.clone()
+                    };
+                    overlay = Some(LoaderOverlay {
+                        id,
+                        main_class: found.main_class.clone(),
+                        libraries: found
+                            .libraries
+                            .iter()
+                            .map(|item| Library {
+                                name: item.name.clone(),
+                                downloads: None,
+                                natives: None,
+                                rules: None,
+                                url: item.url.clone(),
+                            })
+                            .collect(),
+                        extra_jvm: Vec::new(),
+                        extra_game: Vec::new(),
+                        default_base: FABRIC_MAVEN_URL,
+                    });
                 }
-                profile = Some(found);
-            }
-            Err(_) => {
-                note(
+                Err(_) => note(
                     progress,
                     format!(
-                        "Fabric Loader is not available for Minecraft {mc_version}. Starting it without Fabric."
+                        "Fabric Loader is not available for Minecraft {mc_version}. Starting it without a loader."
                     ),
-                );
+                ),
+            }
+        }
+        Loader::Quilt => match quilt_overlay(client, mc_version) {
+            Ok(found) => overlay = Some(found),
+            Err(error) => note(
+                progress,
+                format!(
+                    "Quilt Loader is not available for Minecraft {mc_version} ({error:#}). Starting it without a loader."
+                ),
+            ),
+        },
+        Loader::Forge => {
+            note(progress, format!("Preparing Forge for Minecraft {mc_version}..."));
+            overlay = Some(forge_overlay(client, game_dir, mc_version, progress)?);
+        }
+        Loader::NeoForge => {
+            note(progress, format!("Preparing NeoForge for Minecraft {mc_version}..."));
+            overlay = Some(neoforge_overlay(client, game_dir, mc_version, progress)?);
+        }
+    }
+
+    if let Some(found) = &overlay {
+        for library in &found.libraries {
+            install_library(
+                client,
+                &libraries_dir,
+                &natives_dir,
+                library,
+                found.default_base,
+                &features,
+                &mut classpath,
+                &mut seen,
+            )?;
+            if let Some(group_artifact) = maven_group_artifact(&library.name) {
+                loader_groups_artifacts.insert(group_artifact);
             }
         }
     }
 
     for library in &version.libraries {
-        if !rules_allow(library.rules.as_deref(), &features) {
-            continue;
-        }
         if let Some(group_artifact) = maven_group_artifact(&library.name) {
-            if fabric_groups_artifacts.contains(&group_artifact) {
+            if loader_groups_artifacts.contains(&group_artifact) {
                 continue;
             }
         }
-
-        match &library.downloads {
-            Some(downloads) => {
-                if let Some(artifact) = &downloads.artifact {
-                    let relative = match &artifact.path {
-                        Some(path) if !path.is_empty() => path.clone(),
-                        _ => maven_path(&library.name)?,
-                    };
-                    let dest = libraries_dir.join(&relative);
-                    ensure_download(
-                        client,
-                        &artifact.url,
-                        &dest,
-                        Checksums {
-                            sha1: artifact.sha1.as_deref(),
-                            sha512: None,
-                            size: artifact.size,
-                            quick_skip: false,
-                        },
-                    )
-                    .with_context(|| format!("Could not download library {}", library.name))?;
-                    extract_natives(&dest, &natives_dir)
-                        .with_context(|| format!("Could not extract natives from {}", dest.display()))?;
-                    if seen.insert(relative) {
-                        classpath.push(dest);
-                    }
-                }
-
-                // Older manifests use a `natives` map plus classifiers.
-                if let (Some(natives), Some(classifiers)) = (&library.natives, &downloads.classifiers)
-                {
-                    if let Some(classifier_pattern) = natives.get(os_key()) {
-                        let classifier = classifier_pattern.replace("${arch}", arch_bits());
-                        if let Some(artifact) = classifiers.get(&classifier) {
-                            let relative = match &artifact.path {
-                                Some(path) if !path.is_empty() => path.clone(),
-                                _ => format!("{}-{}.jar", maven_path(&library.name)?.trim_end_matches(".jar"), classifier),
-                            };
-                            let dest = libraries_dir.join(&relative);
-                            ensure_download(
-                                client,
-                                &artifact.url,
-                                &dest,
-                                Checksums {
-                                    sha1: artifact.sha1.as_deref(),
-                                    sha512: None,
-                                    size: artifact.size,
-                                    quick_skip: false,
-                                },
-                            )?;
-                            extract_natives(&dest, &natives_dir)?;
-                        }
-                    }
-                }
-            }
-            None => {
-                // Fabric-style library entry with only a Maven coordinate and repo URL.
-                let relative = maven_path(&library.name)?;
-                let base = library
-                    .url
-                    .clone()
-                    .filter(|url| !url.trim().is_empty())
-                    .unwrap_or_else(|| DEFAULT_LIBRARY_URL.to_owned());
-                let url = maven_download_url(&base, &relative);
-                let dest = libraries_dir.join(&relative);
-                ensure_download(client, &url, &dest, Checksums::NONE)
-                    .with_context(|| format!("Could not download library {}", library.name))?;
-                extract_natives(&dest, &natives_dir)?;
-                if seen.insert(relative) {
-                    classpath.push(dest);
-                }
-            }
-        }
+        install_library(
+            client,
+            &libraries_dir,
+            &natives_dir,
+            library,
+            DEFAULT_LIBRARY_URL,
+            &features,
+            &mut classpath,
+            &mut seen,
+        )?;
     }
 
     if seen.insert(client_jar.to_string_lossy().into_owned()) {
@@ -546,8 +524,16 @@ pub fn prepare(
     }
 
     let mut mods_installed = 0usize;
-    if install_mods && profile.is_none() {
-        note(progress, "Skipping mods: Fabric is not available for this version.");
+    if install_mods && overlay.is_none() {
+        note(progress, "Skipping mods: no compatible loader was found for this version.");
+    } else if install_mods && !loader.installs_fps_mods() {
+        note(
+            progress,
+            format!(
+                "Keeping the mods folder as it is: the automatic FPS mod set is for Fabric and Quilt. Add {} mods from the Mods page.",
+                loader.short()
+            ),
+        );
     } else if install_mods {
         note(progress, "Installing FPS mods from Modrinth...");
         let installed = crate::mods::install_fps_mods(client, game_dir, mc_version)?;
@@ -584,12 +570,9 @@ pub fn prepare(
         .to_string_lossy()
         .into_owned();
 
-    let version_name = match profile.as_ref() {
-        Some(profile) if !profile.id.trim().is_empty() => profile.id.clone(),
-        Some(_) => format!(
-            "noir-{mc_version}-fabric-{}",
-            loader_version.unwrap_or_default()
-        ),
+    let version_name = match overlay.as_ref() {
+        Some(found) if !found.id.trim().is_empty() => found.id.clone(),
+        Some(_) => format!("noir-{mc_version}-{}", loader.key()),
         None => format!("noir-{mc_version}-vanilla"),
     };
 
@@ -620,6 +603,11 @@ pub fn prepare(
         Some(items) => expand_arguments(items, &features, &vars)?,
         None => Vec::new(),
     };
+    if let Some(found) = &overlay {
+        if !found.extra_jvm.is_empty() {
+            jvm_args.extend(expand_arguments(&found.extra_jvm, &features, &vars)?);
+        }
+    }
     if !jvm_args.iter().any(|arg| arg == "-cp" || arg == "-classpath") {
         jvm_args.push("-cp".to_owned());
         jvm_args.push(vars["classpath"].clone());
@@ -645,6 +633,11 @@ pub fn prepare(
             .map(|part| substitute(part, &vars))
             .collect(),
     };
+    if let Some(found) = &overlay {
+        if !found.extra_game.is_empty() {
+            game_args.extend(expand_arguments(&found.extra_game, &features, &vars)?);
+        }
+    }
 
     if let Some(address) = server.map(str::trim).filter(|address| !address.is_empty()) {
         if supports_quick_play(mc_version) {
@@ -671,9 +664,9 @@ pub fn prepare(
         }
     }
 
-    let main_class = profile
+    let main_class = overlay
         .as_ref()
-        .map(|profile| profile.main_class.clone())
+        .map(|found| found.main_class.clone())
         .unwrap_or_else(|| version.main_class.clone());
 
     let mut args = Vec::new();
@@ -717,6 +710,468 @@ pub fn prepare(
         classpath_entries: classpath.len(),
         mods_installed,
     })
+}
+
+const QUILT_META_URL: &str = "https://meta.quiltmc.org/v3/versions/loader";
+const QUILT_MAVEN_URL: &str = "https://maven.quiltmc.org/repository/release/";
+const FORGE_PROMOTIONS_URL: &str =
+    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const FORGE_METADATA_URL: &str =
+    "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
+const FORGE_MAVEN_BASE: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
+const NEOFORGE_METADATA_URL: &str =
+    "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
+const NEOFORGE_MAVEN_BASE: &str =
+    "https://maven.neoforged.net/releases/net/neoforged/neoforge";
+
+/// Libraries, main class, and extra arguments added by a mod loader on top of vanilla.
+struct LoaderOverlay {
+    id: String,
+    main_class: String,
+    libraries: Vec<Library>,
+    extra_jvm: Vec<Value>,
+    extra_game: Vec<Value>,
+    default_base: &'static str,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoaderVersionJson {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    main_class: String,
+    #[serde(default)]
+    arguments: Option<Arguments>,
+    #[serde(default)]
+    libraries: Vec<Library>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuiltLoaderEntry {
+    loader: QuiltLoaderInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuiltLoaderInfo {
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoaderPromotions {
+    #[serde(default)]
+    promos: HashMap<String, String>,
+}
+
+/// Download one library (artifact, native classifier, or plain Maven coordinate) and add it to the classpath.
+#[allow(clippy::too_many_arguments)]
+fn install_library(
+    client: &Client,
+    libraries_dir: &Path,
+    natives_dir: &Path,
+    library: &Library,
+    default_base: &str,
+    features: &HashMap<String, bool>,
+    classpath: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    if !rules_allow(library.rules.as_deref(), features) {
+        return Ok(());
+    }
+    match &library.downloads {
+        Some(downloads) => {
+            if let Some(artifact) = &downloads.artifact {
+                let relative = match &artifact.path {
+                    Some(path) if !path.is_empty() => path.clone(),
+                    _ => maven_path(&library.name)?,
+                };
+                let dest = libraries_dir.join(&relative);
+                ensure_download(
+                    client,
+                    &artifact.url,
+                    &dest,
+                    Checksums {
+                        sha1: artifact.sha1.as_deref(),
+                        sha512: None,
+                        size: artifact.size,
+                        quick_skip: false,
+                    },
+                )
+                .with_context(|| format!("Could not download library {}", library.name))?;
+                extract_natives(&dest, natives_dir)
+                    .with_context(|| format!("Could not extract natives from {}", dest.display()))?;
+                if seen.insert(relative) {
+                    classpath.push(dest);
+                }
+            }
+
+            // Older manifests use a `natives` map plus classifiers.
+            if let (Some(natives), Some(classifiers)) = (&library.natives, &downloads.classifiers) {
+                if let Some(classifier_pattern) = natives.get(os_key()) {
+                    let classifier = classifier_pattern.replace("${arch}", arch_bits());
+                    if let Some(artifact) = classifiers.get(&classifier) {
+                        let relative = match &artifact.path {
+                            Some(path) if !path.is_empty() => path.clone(),
+                            _ => format!(
+                                "{}-{}.jar",
+                                maven_path(&library.name)?.trim_end_matches(".jar"),
+                                classifier
+                            ),
+                        };
+                        let dest = libraries_dir.join(&relative);
+                        ensure_download(
+                            client,
+                            &artifact.url,
+                            &dest,
+                            Checksums {
+                                sha1: artifact.sha1.as_deref(),
+                                sha512: None,
+                                size: artifact.size,
+                                quick_skip: false,
+                            },
+                        )?;
+                        extract_natives(&dest, natives_dir)?;
+                    }
+                }
+            }
+        }
+        None => {
+            // Loader-style library entry with only a Maven coordinate and repo URL.
+            let relative = maven_path(&library.name)?;
+            let base = library
+                .url
+                .clone()
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| default_base.to_owned());
+            let url = maven_download_url(&base, &relative);
+            let dest = libraries_dir.join(&relative);
+            ensure_download(client, &url, &dest, Checksums::NONE)
+                .with_context(|| format!("Could not download library {}", library.name))?;
+            extract_natives(&dest, natives_dir)?;
+            if seen.insert(relative) {
+                classpath.push(dest);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fetch_text(client: &Client, url: &str) -> Result<String> {
+    let response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("Could not reach {url}"))?;
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "{}",
+            format!(
+                "Request failed with HTTP {}: {}",
+                status.as_u16(),
+                text.trim().chars().take(160).collect::<String>()
+            )
+        );
+    }
+    Ok(text)
+}
+
+fn quilt_overlay(client: &Client, mc_version: &str) -> Result<LoaderOverlay> {
+    let list_url = format!("{QUILT_META_URL}/{mc_version}");
+    let entries: Vec<QuiltLoaderEntry> = fetch_json(client, &list_url)?;
+    let loader_version = entries
+        .first()
+        .map(|entry| entry.loader.version.clone())
+        .filter(|version| !version.trim().is_empty())
+        .with_context(|| format!("No Quilt Loader build exists for Minecraft {mc_version}"))?;
+    let profile_url = format!("{QUILT_META_URL}/{mc_version}/{loader_version}/profile/json");
+    let found: FabricProfile = fetch_json(client, &profile_url)?;
+    let id = if found.id.trim().is_empty() {
+        format!("noir-{mc_version}-quilt-{loader_version}")
+    } else {
+        found.id.clone()
+    };
+    Ok(LoaderOverlay {
+        id,
+        main_class: found.main_class.clone(),
+        libraries: found
+            .libraries
+            .iter()
+            .map(|item| Library {
+                name: item.name.clone(),
+                downloads: None,
+                natives: None,
+                rules: None,
+                url: item.url.clone(),
+            })
+            .collect(),
+        extra_jvm: Vec::new(),
+        extra_game: Vec::new(),
+        default_base: QUILT_MAVEN_URL,
+    })
+}
+
+/// Forge version for a Minecraft version, from the official promotions list or Maven metadata.
+pub fn resolve_forge_version(client: &Client, mc_version: &str) -> Result<String> {
+    if let Ok(promotions) = fetch_json::<LoaderPromotions>(client, FORGE_PROMOTIONS_URL) {
+        let recommended = format!("{mc_version}-recommended");
+        let latest = format!("{mc_version}-latest");
+        if let Some(version) = promotions
+            .promos
+            .get(&recommended)
+            .or_else(|| promotions.promos.get(&latest))
+            .filter(|version| !version.trim().is_empty())
+        {
+            return Ok(version.clone());
+        }
+    }
+    let metadata = fetch_text(client, FORGE_METADATA_URL)?;
+    let prefix = format!("{mc_version}-");
+    let mut versions: Vec<String> = Vec::new();
+    for chunk in metadata.split("<version>").skip(1) {
+        if let Some(end) = chunk.find("</version>") {
+            let version = chunk[..end].trim();
+            if let Some(forge) = version.strip_prefix(&prefix) {
+                if !forge.is_empty() && forge.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    versions.push(version.to_owned());
+                }
+            }
+        }
+    }
+    versions
+        .last()
+        .map(|version| version[prefix.len()..].to_owned())
+        .with_context(|| format!("Forge has no build for Minecraft {mc_version}"))
+}
+
+/// NeoForge version prefix for a Minecraft version, for example 1.21.4 -> `21.4.`.
+/// NeoForge starts at Minecraft 1.20.2 and does not make 1.20.1 builds.
+pub fn neoforge_prefix(mc_version: &str) -> Option<String> {
+    let mut parts = mc_version.trim().split('.');
+    if parts.next()? != "1" {
+        return None;
+    }
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if (minor, patch) < (20, 2) {
+        return None;
+    }
+    Some(format!("{minor}.{patch}."))
+}
+
+fn numeric_version_parts(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Newest NeoForge version for a Minecraft version, from the official Maven metadata.
+pub fn resolve_neoforge_version(client: &Client, mc_version: &str) -> Result<String> {
+    let prefix = neoforge_prefix(mc_version).with_context(|| {
+        format!("NeoForge supports Minecraft 1.20.2 and newer releases, not {mc_version}")
+    })?;
+    let metadata = fetch_text(client, NEOFORGE_METADATA_URL)?;
+    let mut matching: Vec<&str> = Vec::new();
+    for chunk in metadata.split("<version>").skip(1) {
+        if let Some(end) = chunk.find("</version>") {
+            let version = chunk[..end].trim();
+            if version.starts_with(&prefix) {
+                matching.push(version);
+            }
+        }
+    }
+    matching.sort_by(|a, b| numeric_version_parts(a).cmp(&numeric_version_parts(b)));
+    matching
+        .iter()
+        .rev()
+        .find(|version| !version.contains('-'))
+        .or_else(|| matching.last())
+        .map(|version| (*version).to_owned())
+        .with_context(|| format!("NeoForge has no build for Minecraft {mc_version}"))
+}
+
+fn forge_overlay(
+    client: &Client,
+    game_dir: &Path,
+    mc_version: &str,
+    progress: Option<Progress<'_>>,
+) -> Result<LoaderOverlay> {
+    let forge_version = resolve_forge_version(client, mc_version)?;
+    let url = format!(
+        "{FORGE_MAVEN_BASE}/{mc_version}-{forge_version}/forge-{mc_version}-{forge_version}-installer.jar"
+    );
+    let filename = format!("forge-{mc_version}-{forge_version}-installer.jar");
+    run_loader_installer(
+        client,
+        game_dir,
+        mc_version,
+        &url,
+        &filename,
+        progress,
+        "Forge",
+    )
+}
+
+fn neoforge_overlay(
+    client: &Client,
+    game_dir: &Path,
+    mc_version: &str,
+    progress: Option<Progress<'_>>,
+) -> Result<LoaderOverlay> {
+    let version = resolve_neoforge_version(client, mc_version)?;
+    let url = format!("{NEOFORGE_MAVEN_BASE}/{version}/neoforge-{version}-installer.jar");
+    let filename = format!("neoforge-{version}-installer.jar");
+    run_loader_installer(
+        client,
+        game_dir,
+        mc_version,
+        &url,
+        &filename,
+        progress,
+        "NeoForge",
+    )
+}
+
+/// Download a Forge/NeoForge installer, run it in headless mode, and read its version profile.
+fn run_loader_installer(
+    client: &Client,
+    game_dir: &Path,
+    mc_version: &str,
+    url: &str,
+    filename: &str,
+    progress: Option<Progress<'_>>,
+    label: &str,
+) -> Result<LoaderOverlay> {
+    let installers_dir = game_dir.join("installers");
+    fs::create_dir_all(&installers_dir)?;
+    let installer = installers_dir.join(filename);
+    note(progress, format!("Downloading the {label} installer..."));
+    ensure_download(client, url, &installer, Checksums::NONE)
+        .with_context(|| format!("Could not download the {label} installer from {url}"))?;
+
+    let profile_id = read_installer_profile_id(&installer)
+        .with_context(|| format!("Could not read the {label} installer profile"))?;
+    let profile_path = game_dir
+        .join("versions")
+        .join(&profile_id)
+        .join(format!("{profile_id}.json"));
+
+    if !profile_path.is_file() {
+        let required_java = required_java_for(mc_version);
+        let java = match find_java_for(required_java) {
+            Some(java) => java,
+            None => install_java(client, required_java, progress).with_context(|| {
+                format!("Java {required_java} is needed to run the {label} installer and could not be installed")
+            })?,
+        };
+        // Forge installers look for launcher_profiles.json in the target folder.
+        let profiles = game_dir.join("launcher_profiles.json");
+        if !profiles.exists() {
+            fs::write(&profiles, "{\"profiles\":{}}\n")?;
+        }
+        note(
+            progress,
+            format!("Running the {label} installer (this can take a minute)..."),
+        );
+        let mut command = Command::new(&java);
+        command
+            .arg("-Djava.awt.headless=true")
+            .arg("-jar")
+            .arg(&installer)
+            .arg("--installClient")
+            .arg(absolute(game_dir)?)
+            .current_dir(game_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output().with_context(|| {
+            format!(
+                "Could not start the {label} installer with Java at {}",
+                java.display()
+            )
+        })?;
+        if !output.status.success() || !profile_path.is_file() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let lines: Vec<&str> = combined
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let tail: String = lines
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            bail!(
+                "The {label} installer failed ({}). {}",
+                output.status,
+                tail.chars().take(400).collect::<String>()
+            );
+        }
+        note(progress, format!("{label} installed."));
+    }
+
+    let text = fs::read_to_string(&profile_path)
+        .with_context(|| format!("Could not read the {label} profile {}", profile_path.display()))?;
+    let profile: LoaderVersionJson = serde_json::from_str(&text)
+        .with_context(|| format!("Could not parse the {label} profile {}", profile_path.display()))?;
+    if profile.main_class.trim().is_empty() {
+        bail!("The {label} profile has no main class");
+    }
+    let arguments = profile.arguments.unwrap_or_default();
+    Ok(LoaderOverlay {
+        id: if profile.id.trim().is_empty() {
+            profile_id
+        } else {
+            profile.id
+        },
+        main_class: profile.main_class,
+        libraries: profile.libraries,
+        extra_jvm: arguments.jvm.unwrap_or_default(),
+        extra_game: arguments.game.unwrap_or_default(),
+        default_base: DEFAULT_LIBRARY_URL,
+    })
+}
+
+fn read_installer_profile_id(installer: &Path) -> Result<String> {
+    let file = File::open(installer)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut entry = archive
+        .by_name("version.json")
+        .context("the installer has no version.json")?;
+    let mut text = String::new();
+    entry.read_to_string(&mut text)?;
+    let value: Value = serde_json::from_str(&text)?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        bail!("the installer has an unsafe profile id");
+    }
+    Ok(id)
 }
 
 /// Start Java and wait for the game to exit. Returns the exit code.
@@ -1648,6 +2103,36 @@ mod tests {
         assert_eq!(rules_allow(Some(&rules), &none), os_name() != "windows");
         let rules = vec![rule("allow", Some("linux"), None)];
         assert_eq!(rules_allow(Some(&rules), &none), os_name() == "linux");
+    }
+
+    #[test]
+    fn neoforge_prefixes_follow_minecraft_versions() {
+        assert_eq!(neoforge_prefix("1.20.1"), None);
+        assert_eq!(neoforge_prefix("1.20.2"), Some("20.2.".to_owned()));
+        assert_eq!(neoforge_prefix("1.20.4"), Some("20.4.".to_owned()));
+        assert_eq!(neoforge_prefix("1.21.4"), Some("21.4.".to_owned()));
+        assert_eq!(neoforge_prefix("1.21"), None);
+        assert_eq!(neoforge_prefix("1.21.4.1"), None);
+        assert_eq!(neoforge_prefix("24w14a"), None);
+        assert_eq!(neoforge_prefix("b1.7.3"), None);
+    }
+
+    #[test]
+    fn forge_promotions_json_shape() {
+        let parsed: LoaderPromotions = serde_json::from_str(
+            r#"{"homepage":"https://example.test/","promos":{"1.20.1-recommended":"47.4.32","1.20.1-latest":"47.4.40"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.promos.get("1.20.1-recommended").map(String::as_str),
+            Some("47.4.32")
+        );
+        assert_eq!(
+            parsed.promos.get("1.20.1-latest").map(String::as_str),
+            Some("47.4.40")
+        );
+        let empty: LoaderPromotions = serde_json::from_str("{}").unwrap();
+        assert!(empty.promos.is_empty());
     }
 
     #[test]

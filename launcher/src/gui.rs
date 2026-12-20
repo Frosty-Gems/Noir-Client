@@ -8,6 +8,8 @@
 use crate::actions;
 use crate::api::{self, ServerInfo};
 use crate::config::{self, Account, Cosmetic, CosmeticsFile};
+use crate::curseforge::{self, CfFile, CfMod};
+use crate::loader::Loader;
 use crate::minecraft::{self, VersionEntry};
 use crate::mods::{self, InstalledMod, ModProfiles, ModSearchHit, ProjectVersion};
 use crate::server::{self, LocalServerConfig, LocalServerProcess, ServerSnapshot};
@@ -78,6 +80,9 @@ struct Prefs {
     version: String,
     #[serde(default = "default_fabric")]
     fabric: bool,
+    /// Mod loader key: fabric, quilt, forge, neoforge, or vanilla. Empty uses `fabric`.
+    #[serde(default)]
+    loader: String,
     /// Extra JVM arguments, split on spaces (for example `-XX:+UseG1GC`).
     #[serde(default)]
     jvm_args: String,
@@ -127,6 +132,7 @@ impl Default for Prefs {
             api_url: String::new(),
             version: default_version(),
             fabric: default_fabric(),
+            loader: String::new(),
             jvm_args: String::new(),
             window_width: 0,
             window_height: 0,
@@ -262,12 +268,28 @@ fn version_type_color(version_type: &str) -> Color32 {
     }
 }
 
+/// Loader chosen in Prefs. Older files that only have `fabric` still work.
+fn active_loader(prefs: &Prefs) -> Loader {
+    match Loader::parse(&prefs.loader) {
+        Some(loader) => loader,
+        None if prefs.fabric => Loader::Fabric,
+        None => Loader::Vanilla,
+    }
+}
+
+fn set_loader(prefs: &mut Prefs, loader: Loader) {
+    prefs.loader = loader.key().to_owned();
+    prefs.fabric = loader.supports_mods();
+}
+
 /// Short loader label for the chosen version, for example `Fabric 0.20.1 + FPS mods`.
-fn loader_label(fabric: bool) -> String {
-    if fabric {
-        format!("Fabric {} + FPS mods", config::DEFAULT_FABRIC_LOADER)
-    } else {
-        "Vanilla".to_owned()
+fn loader_label(loader: Loader) -> String {
+    match loader {
+        Loader::Fabric => format!("Fabric {} + FPS mods", config::DEFAULT_FABRIC_LOADER),
+        Loader::Quilt => "Quilt Loader + FPS mods".to_owned(),
+        Loader::Forge => "Forge".to_owned(),
+        Loader::NeoForge => "NeoForge".to_owned(),
+        Loader::Vanilla => "Vanilla".to_owned(),
     }
 }
 
@@ -344,6 +366,8 @@ type CosmeticsResult = Result<CosmeticsFile, String>;
 type ServersResult = Result<Vec<ServerInfo>, String>;
 type VersionsResult = Result<Vec<VersionEntry>, String>;
 type ModSearchResult = Result<Vec<ModSearchHit>, String>;
+type CfSearchResult = Result<Vec<CfMod>, String>;
+type CfFilesResult = Result<Vec<CfFile>, String>;
 type ModVersionsResult = Result<Vec<ProjectVersion>, String>;
 type ModInstallResult = Result<String, String>;
 type SkinResult = Result<String, String>;
@@ -411,6 +435,20 @@ struct NoirApp {
     profiles: ModProfiles,
     profile_name: String,
     profile_code_in: String,
+    // CurseForge browser.
+    mod_curseforge: bool,
+    cf_results: Vec<CfMod>,
+    cf_results_error: Option<String>,
+    cf_search_rx: Option<Receiver<CfSearchResult>>,
+    cf_searching: bool,
+    cf_searched: bool,
+    cf_open_mod: Option<u32>,
+    cf_files: Vec<CfFile>,
+    cf_files_loading: bool,
+    cf_files_error: Option<String>,
+    cf_files_rx: Option<Receiver<CfFilesResult>>,
+    cf_key_input: String,
+    cf_key_message: Option<(String, bool)>,
 
     // Skins page.
     skin_library: SkinLibrary,
@@ -502,6 +540,19 @@ impl NoirApp {
             profiles: mods::load_profiles(),
             profile_name: String::new(),
             profile_code_in: String::new(),
+            mod_curseforge: false,
+            cf_results: Vec::new(),
+            cf_results_error: None,
+            cf_search_rx: None,
+            cf_searching: false,
+            cf_searched: false,
+            cf_open_mod: None,
+            cf_files: Vec::new(),
+            cf_files_loading: false,
+            cf_files_error: None,
+            cf_files_rx: None,
+            cf_key_input: String::new(),
+            cf_key_message: None,
             skin_library: skins::load_library(),
             skin_player_input: String::new(),
             skin_name_input: String::new(),
@@ -536,6 +587,8 @@ impl NoirApp {
             || self.servers_rx.is_some()
             || self.versions_rx.is_some()
             || self.mod_search_rx.is_some()
+            || self.cf_search_rx.is_some()
+            || self.cf_files_rx.is_some()
             || self.mod_versions_rx.is_some()
             || self.mod_install_rx.is_some()
             || self.skin_rx.is_some()
@@ -787,6 +840,63 @@ impl NoirApp {
                     self.mod_versions_error = None;
                 }
                 Err(message) => self.mod_versions_error = Some(message),
+            }
+        }
+
+        // CurseForge search messages.
+        let mut cf_search_result: Option<CfSearchResult> = None;
+        if let Some(rx) = &self.cf_search_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => cf_search_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        cf_search_result = Some(Err(
+                            "The CurseForge search stopped unexpectedly.".to_owned()
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = cf_search_result {
+            self.cf_search_rx = None;
+            self.cf_searching = false;
+            self.cf_searched = true;
+            match result {
+                Ok(list) => {
+                    self.cf_results = list;
+                    self.cf_results_error = None;
+                }
+                Err(message) => self.cf_results_error = Some(message),
+            }
+        }
+
+        // CurseForge file list messages.
+        let mut cf_files_result: Option<CfFilesResult> = None;
+        if let Some(rx) = &self.cf_files_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => cf_files_result = Some(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        cf_files_result = Some(Err(
+                            "The CurseForge file list stopped unexpectedly.".to_owned()
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = cf_files_result {
+            self.cf_files_rx = None;
+            self.cf_files_loading = false;
+            match result {
+                Ok(list) => {
+                    self.cf_files = list;
+                    self.cf_files_error = None;
+                }
+                Err(message) => self.cf_files_error = Some(message),
             }
         }
 
@@ -1075,7 +1185,7 @@ impl NoirApp {
             push_log(&mut self.launch_log, format!("Error: {message}"));
             return;
         }
-        let fabric = self.prefs.fabric;
+        let loader = active_loader(&self.prefs);
 
         self.launching = true;
         self.launch_error = None;
@@ -1084,7 +1194,7 @@ impl NoirApp {
             &mut self.launch_log,
             format!(
                 "Preparing Minecraft {version} with {}...",
-                loader_label(fabric)
+                loader_label(loader)
             ),
         );
 
@@ -1140,10 +1250,10 @@ impl NoirApp {
                     log(&format!(
                         "Debug: game folder {}, memory {memory}, loader {}",
                         game_dir.display(),
-                        loader_label(fabric)
+                        loader_label(loader)
                     ));
                 }
-                if fabric && prefs.mod_auto_update {
+                if loader.supports_mods() && prefs.mod_auto_update {
                     match mods::update_all_mods(&client, &game_dir) {
                         Ok(updates) if updates.is_empty() => {
                             if prefs.debug_mode {
@@ -1177,12 +1287,8 @@ impl NoirApp {
                     &client,
                     &game_dir,
                     &version,
-                    if fabric {
-                        Some(config::DEFAULT_FABRIC_LOADER)
-                    } else {
-                        None
-                    },
-                    fabric,
+                    loader,
+                    loader.supports_mods(),
                     &auth,
                     &memory,
                     server,
@@ -1245,14 +1351,14 @@ impl NoirApp {
                 return;
             }
         };
-        let fabric = self.prefs.fabric;
+        let loader = active_loader(&self.prefs);
         let prefs = self.prefs.clone();
         self.launching = true;
         self.launch_error = None;
         self.launch_log.clear();
         push_log(
             &mut self.launch_log,
-            format!("Repairing Minecraft {version} files ({}),", loader_label(fabric)),
+            format!("Repairing Minecraft {version} files ({}),", loader_label(loader)),
         );
         let (tx, rx) = mpsc::channel();
         self.launch_rx = Some(rx);
@@ -1277,12 +1383,8 @@ impl NoirApp {
                     &client,
                     &game_dir,
                     &version,
-                    if fabric {
-                        Some(config::DEFAULT_FABRIC_LOADER)
-                    } else {
-                        None
-                    },
-                    fabric,
+                    loader,
+                    loader.supports_mods(),
                     &auth,
                     &memory,
                     None,
@@ -1306,6 +1408,14 @@ impl NoirApp {
         if self.mod_searching {
             return;
         }
+        let loader = active_loader(&self.prefs);
+        let Some(loader_name) = loader.modrinth() else {
+            self.mod_results_error = Some(
+                "Choose Fabric, Quilt, Forge, or NeoForge first. Mods need a mod loader.".to_owned(),
+            );
+            self.mod_searched = true;
+            return;
+        };
         self.mod_searching = true;
         self.mod_results_error = None;
         let version = self.prefs.version.clone();
@@ -1318,7 +1428,9 @@ impl NoirApp {
         let repaint = ctx.clone();
         thread::spawn(move || {
             let result = config::build_http_client(Duration::from_secs(30))
-                .and_then(|client| mods::search_mods(&client, &query, &version, &category, &sort))
+                .and_then(|client| {
+                    mods::search_mods(&client, &query, &version, loader_name, &category, &sort)
+                })
                 .map_err(err_text);
             let _ = tx.send(result);
             repaint.request_repaint();
@@ -1330,6 +1442,9 @@ impl NoirApp {
             self.open_project = None;
             return;
         }
+        let Some(loader_name) = active_loader(&self.prefs).modrinth() else {
+            return;
+        };
         self.open_project = Some(project_id.to_owned());
         self.mod_versions.clear();
         self.mod_versions_error = None;
@@ -1341,7 +1456,9 @@ impl NoirApp {
         let repaint = ctx.clone();
         thread::spawn(move || {
             let result = config::build_http_client(Duration::from_secs(30))
-                .and_then(|client| mods::list_project_versions(&client, &project, &version))
+                .and_then(|client| {
+                    mods::list_project_versions(&client, &project, &version, loader_name)
+                })
                 .map_err(err_text);
             let _ = tx.send(result);
             repaint.request_repaint();
@@ -1396,6 +1513,9 @@ impl NoirApp {
         if self.mod_install_rx.is_some() {
             return;
         }
+        let Some(loader_name) = active_loader(&self.prefs).modrinth() else {
+            return;
+        };
         self.mod_installing = Some(format!("{title} (latest)"));
         self.mod_message = None;
         let dir = config::instance_dir(&self.prefs.version);
@@ -1408,7 +1528,109 @@ impl NoirApp {
                 fs::create_dir_all(&dir)
                     .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
                 let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
-                let install = mods::install_latest(&client, &dir, &slug, &mc_version).map_err(err_text)?;
+                let install = mods::install_latest(&client, &dir, &slug, &mc_version, loader_name)
+                    .map_err(err_text)?;
+                Ok(format!(
+                    "Installed {} {}. Press PLAY to use it.",
+                    install.name, install.version
+                ))
+            })();
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_cf_search(&mut self, ctx: &egui::Context) {
+        if self.cf_searching {
+            return;
+        }
+        let loader = active_loader(&self.prefs);
+        let Some(loader_name) = loader.modrinth() else {
+            self.cf_results_error = Some(
+                "Choose Fabric, Quilt, Forge, or NeoForge first. Mods need a mod loader.".to_owned(),
+            );
+            self.cf_searched = true;
+            return;
+        };
+        self.cf_searching = true;
+        self.cf_results_error = None;
+        let version = self.prefs.version.clone();
+        let query = self.mod_search.clone();
+        let sort = self.mod_sort.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cf_search_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = if curseforge::has_key() {
+                config::build_http_client(Duration::from_secs(30))
+                    .and_then(|client| {
+                        curseforge::search_mods(&client, &query, &version, loader_name, &sort)
+                    })
+                    .map_err(err_text)
+            } else {
+                Err(format!(
+                    "CurseForge needs a free API key. Open Settings > CurseForge API key to paste one. Get a key at {}.",
+                    curseforge::KEY_URL
+                ))
+            };
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn open_cf_mod(&mut self, ctx: &egui::Context, mod_id: u32) {
+        if self.cf_open_mod == Some(mod_id) {
+            self.cf_open_mod = None;
+            return;
+        }
+        let Some(loader_name) = active_loader(&self.prefs).modrinth() else {
+            return;
+        };
+        self.cf_open_mod = Some(mod_id);
+        self.cf_files.clear();
+        self.cf_files_error = None;
+        self.cf_files_loading = true;
+        let version = self.prefs.version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cf_files_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = config::build_http_client(Duration::from_secs(30))
+                .and_then(|client| curseforge::list_files(&client, mod_id, &version, loader_name))
+                .map_err(err_text);
+            let _ = tx.send(result);
+            repaint.request_repaint();
+        });
+    }
+
+    fn install_cf_mod(&mut self, ctx: &egui::Context, cf_mod: CfMod, file: Option<CfFile>) {
+        if self.mod_install_rx.is_some() {
+            return;
+        }
+        let Some(loader_name) = active_loader(&self.prefs).modrinth() else {
+            return;
+        };
+        let label = match &file {
+            Some(file) => format!("{} {}", cf_mod.name, file.display_name),
+            None => format!("{} (latest)", cf_mod.name),
+        };
+        self.mod_installing = Some(label);
+        self.mod_message = None;
+        let dir = config::instance_dir(&self.prefs.version);
+        let mc_version = self.prefs.version.clone();
+        let (tx, rx) = mpsc::channel();
+        self.mod_install_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                fs::create_dir_all(&dir)
+                    .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+                let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                let install = match file {
+                    Some(file) => curseforge::install_file(&client, &dir, &cf_mod, &file),
+                    None => curseforge::install_latest(&client, &dir, cf_mod.id, &mc_version, loader_name),
+                }
+                .map_err(err_text)?;
                 Ok(format!(
                     "Installed {} {}. Press PLAY to use it.",
                     install.name, install.version
@@ -1604,7 +1826,7 @@ impl NoirApp {
                 RichText::new(format!(
                     "Minecraft {} · {}",
                     self.prefs.version,
-                    if self.prefs.fabric { "Fabric" } else { "Vanilla" }
+                    active_loader(&self.prefs).short()
                 ))
                 .size(11.5)
                 .color(MUTED),
@@ -1686,12 +1908,20 @@ impl NoirApp {
                     .color(MUTED),
                 );
                 ui.add_space(8.0);
-                ui.checkbox(
-                    &mut self.prefs.fabric,
-                    RichText::new("Fabric + FPS mods").size(13.5).color(TEXT),
-                );
+                let current = active_loader(&self.prefs);
+                egui::ComboBox::from_id_salt("home_loader")
+                    .selected_text(current.label())
+                    .width(242.0)
+                    .show_ui(ui, |ui| {
+                        for option in Loader::ALL {
+                            if ui.selectable_label(current == option, option.label()).clicked() {
+                                set_loader(&mut self.prefs, option);
+                            }
+                        }
+                    });
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Fabric is added when it is available for the version.")
+                    RichText::new("Fabric, Quilt, Forge, and NeoForge install from their official sources. Add mods on the Mods page.")
                         .size(11.5)
                         .color(MUTED),
                 );
@@ -1927,11 +2157,8 @@ impl NoirApp {
             FontId::proportional(if compact { 29.0 } else { 38.0 }),
             TEXT,
         );
-        let line = format!(
-            "{} · {}",
-            self.prefs.version,
-            loader_label(self.prefs.fabric)
-        );
+        let loader = active_loader(&self.prefs);
+        let line = format!("{} · {}", self.prefs.version, loader_label(loader));
         painter.text(
             Pos2::new(left, rect.top() + if compact { 102.0 } else { 112.0 }),
             Align2::LEFT_TOP,
@@ -1947,8 +2174,12 @@ impl NoirApp {
             version_type_for_pill(&self.prefs.version),
             ACCENT_HOVER,
         )];
-        if self.prefs.fabric {
+        if loader.installs_fps_mods() {
             chips.push(("FPS MODS".to_owned(), GREEN));
+            chips.push(("COSMETICS".to_owned(), CYAN));
+        } else if loader.supports_mods() {
+            chips.push((loader.short().to_uppercase(), ACCENT_HOVER));
+            chips.push(("MODS".to_owned(), GREEN));
             chips.push(("COSMETICS".to_owned(), CYAN));
         } else {
             chips.push(("VANILLA".to_owned(), MUTED));
@@ -2017,7 +2248,7 @@ impl NoirApp {
             format!(
                 "Minecraft {} · {}",
                 self.prefs.version,
-                if self.prefs.fabric { "Fabric" } else { "Vanilla" }
+                loader.short()
             ),
             FontId::proportional(12.5),
             MUTED,
@@ -2088,6 +2319,7 @@ impl NoirApp {
         ui.add_space(12.0);
 
         let selected = self.prefs.version.clone();
+        let selected_loader = active_loader(&self.prefs);
         let mut refresh = false;
         let mut play_now = false;
         let busy = self.launching || self.game_running;
@@ -2100,7 +2332,7 @@ impl NoirApp {
                         RichText::new(format!(
                             "Java {} or newer · {}",
                             minecraft::required_java_for(&selected),
-                            loader_label(self.prefs.fabric)
+                            loader_label(selected_loader)
                         ))
                         .size(12.5)
                         .color(MUTED),
@@ -2140,9 +2372,6 @@ impl NoirApp {
                     ui.label(RichText::new("No versions match your search.").color(MUTED));
                 });
             } else {
-                let total = list.len();
-                let limit = 400usize;
-                let shown = total.min(limit);
                 let spacing = 12.0;
                 let cell_width = ((ui.available_width() - spacing) / 2.0).max(180.0);
                 let mut chosen: Option<String> = None;
@@ -2150,7 +2379,7 @@ impl NoirApp {
                     .num_columns(2)
                     .spacing([spacing, 10.0])
                     .show(ui, |ui| {
-                        for (index, version) in list.iter().take(shown).enumerate() {
+                        for (index, version) in list.iter().enumerate() {
                             let is_selected = version.id == self.prefs.version;
                             if version_card(ui, version, is_selected, cell_width) {
                                 chosen = Some(version.id.clone());
@@ -2162,16 +2391,6 @@ impl NoirApp {
                     });
                 if let Some(id) = chosen {
                     self.prefs.version = id;
-                }
-                if total > shown {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Showing {shown} of {total} versions. Use search to find the rest."
-                        ))
-                        .size(12.0)
-                        .color(MUTED),
-                    );
                 }
             }
         }
@@ -2434,12 +2653,12 @@ impl NoirApp {
         heading(
             ui,
             "Mods",
-            "Browse Modrinth for Fabric mods, manage the mods in your instance, and save mod profiles.",
+            "Browse Modrinth and CurseForge for mods that fit your loader and Minecraft version, manage the installed mods, and save mod profiles.",
         );
         self.sync_installed_mods();
 
         ui.horizontal(|ui| {
-            if chip_button(ui, "Browse Modrinth", self.mods_tab == ModsTab::Browse) {
+            if chip_button(ui, "Browse Mods", self.mods_tab == ModsTab::Browse) {
                 self.mods_tab = ModsTab::Browse;
             }
             ui.add_space(2.0);
@@ -2477,12 +2696,48 @@ impl NoirApp {
     }
 
     fn mods_browse(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let loader = active_loader(&self.prefs);
+        if !loader.supports_mods() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("Choose a mod loader first")
+                        .strong()
+                        .size(15.0)
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Mods need Fabric, Quilt, Forge, or NeoForge. Choose a loader on Home or in Settings, then come back to browse Modrinth and CurseForge.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            });
+            return;
+        }
         let mut do_search = false;
+        let mut switched_source = false;
         card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Source").size(12.0).color(MUTED));
+                if chip_button(ui, "Modrinth", !self.mod_curseforge) && self.mod_curseforge {
+                    self.mod_curseforge = false;
+                    switched_source = true;
+                }
+                if chip_button(ui, "CurseForge", self.mod_curseforge) && !self.mod_curseforge {
+                    self.mod_curseforge = true;
+                    switched_source = true;
+                }
+            });
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.mod_search)
-                        .hint_text("Search Modrinth, for example sodium")
+                        .hint_text(if self.mod_curseforge {
+                            "Search CurseForge, for example jei"
+                        } else {
+                            "Search Modrinth, for example sodium"
+                        })
                         .desired_width(240.0),
                 );
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -2525,17 +2780,33 @@ impl NoirApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "Shows Fabric mods for Minecraft {}. Mods install into the instance of your selected version.",
-                    self.prefs.version
+                    "Shows {} mods for Minecraft {} from {}. Mods install into the instance of your selected version.",
+                    loader.short(),
+                    self.prefs.version,
+                    if self.mod_curseforge { "CurseForge" } else { "Modrinth" }
                 ))
                 .size(12.0)
                 .color(MUTED),
             );
         });
+        if switched_source {
+            self.open_project = None;
+            self.cf_open_mod = None;
+            do_search = true;
+        }
         if do_search {
-            self.start_mod_search(ctx);
+            if self.mod_curseforge {
+                self.start_cf_search(ctx);
+            } else {
+                self.start_mod_search(ctx);
+            }
         }
         ui.add_space(12.0);
+
+        if self.mod_curseforge {
+            self.cf_browse_results(ui, ctx);
+            return;
+        }
 
         if self.mod_searching && self.mod_results.is_empty() {
             loading(ui, "Searching Modrinth...");
@@ -2644,7 +2915,8 @@ impl NoirApp {
                             } else if self.mod_versions.is_empty() {
                                 ui.label(
                                     RichText::new(format!(
-                                        "No Fabric build is available for Minecraft {} yet.",
+                                        "No {} build is available for Minecraft {} yet.",
+                                        active_loader(&self.prefs).short(),
                                         self.prefs.version
                                     ))
                                     .size(12.5)
@@ -2731,6 +3003,223 @@ impl NoirApp {
         }
     }
 
+    fn cf_browse_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.cf_searching && self.cf_results.is_empty() {
+            loading(ui, "Searching CurseForge...");
+            return;
+        }
+        if let Some(error) = self.cf_results_error.clone() {
+            let mut retry = false;
+            let mut open_key_page = false;
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("Could not search CurseForge")
+                        .strong()
+                        .color(RED),
+                );
+                ui.label(RichText::new(error).size(13.0).color(MUTED));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Try again") {
+                        retry = true;
+                    }
+                    if small_button(ui, "Get API key") {
+                        open_key_page = true;
+                    }
+                });
+            });
+            if retry {
+                self.start_cf_search(ctx);
+            }
+            if open_key_page {
+                api::open_browser(curseforge::KEY_URL);
+            }
+            return;
+        }
+        if !self.cf_searched && !self.cf_searching {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new("Press Search to browse CurseForge mods.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+        if self.cf_results.is_empty() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "No CurseForge mods found. Change the search words, sort, loader, or Minecraft version.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+            });
+            return;
+        }
+
+        let mut open_mod: Option<u32> = None;
+        let mut install_latest: Option<CfMod> = None;
+        let mut install_file: Option<(CfMod, CfFile)> = None;
+        let mut open_page: Option<String> = None;
+        let busy = self.mod_install_rx.is_some();
+        let installing = self.mod_installing.clone();
+        for hit in self.cf_results.clone() {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&hit.name).size(17.0).strong().color(TEXT));
+                        let slug = if hit.slug.trim().is_empty() {
+                            format!("cf-{}", hit.id)
+                        } else {
+                            hit.slug.clone()
+                        };
+                        let author = hit.author_names();
+                        let meta = if author.is_empty() {
+                            format!("{} · {} downloads", slug, format_count(hit.download_count))
+                        } else {
+                            format!(
+                                "{} · {} · {} downloads",
+                                slug,
+                                author,
+                                format_count(hit.download_count)
+                            )
+                        };
+                        ui.label(RichText::new(meta).size(12.0).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_button(ui, "CurseForge page") {
+                            open_page = Some(format!(
+                                "https://www.curseforge.com/minecraft/mc-mods/{}",
+                                hit.slug
+                            ));
+                        }
+                        if primary_button_enabled(ui, "Install latest", !busy) {
+                            install_latest = Some(hit.clone());
+                        }
+                        let label = if self.cf_open_mod == Some(hit.id) {
+                            "Hide files"
+                        } else {
+                            "Files"
+                        };
+                        if secondary_button(ui, label) {
+                            open_mod = Some(hit.id);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(truncate(&hit.summary, 190)).size(12.5).color(TEXT));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for category in hit.categories.iter().take(5) {
+                        let name = category.name.trim();
+                        if !name.is_empty() {
+                            pill(ui, &name.to_uppercase(), ACCENT_HOVER);
+                        }
+                    }
+                });
+                if self.cf_open_mod == Some(hit.id) {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(INPUT_BG)
+                        .corner_radius(12)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if self.cf_files_loading {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.label(
+                                        RichText::new("Loading CurseForge files for your loader and version...")
+                                            .size(12.5)
+                                            .color(MUTED),
+                                    );
+                                });
+                            } else if let Some(error) = self.cf_files_error.clone() {
+                                ui.label(RichText::new(error).size(12.5).color(RED));
+                            } else if self.cf_files.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No CurseForge files match this loader and Minecraft version.",
+                                    )
+                                    .size(12.5)
+                                    .color(MUTED),
+                                );
+                            } else {
+                                for file in self.cf_files.clone() {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            let title = if file.display_name.trim().is_empty() {
+                                                file.file_name.clone()
+                                            } else {
+                                                file.display_name.clone()
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("{}  {}", title, file.file_name))
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(TEXT),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {} downloads · {} KB · {}",
+                                                    file.release_label(),
+                                                    format_count(file.download_count),
+                                                    file.file_length / 1024,
+                                                    file.game_versions
+                                                        .iter()
+                                                        .take(3)
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                ))
+                                                .size(11.5)
+                                                .color(MUTED),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let this_one = installing.as_deref()
+                                                == Some(
+                                                    format!(
+                                                        "{} {}",
+                                                        hit.name, file.display_name
+                                                    )
+                                                    .as_str(),
+                                                );
+                                            let label = if this_one {
+                                                "Installing..."
+                                            } else {
+                                                "Install"
+                                            };
+                                            if primary_button_enabled(ui, label, !busy) {
+                                                install_file = Some((hit.clone(), file.clone()));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        });
+                }
+            });
+            ui.add_space(10.0);
+        }
+        if let Some(url) = open_page {
+            api::open_browser(&url);
+        }
+        if let Some(id) = open_mod {
+            self.open_cf_mod(ctx, id);
+        }
+        if let Some(hit) = install_latest {
+            self.install_cf_mod(ctx, hit, None);
+        }
+        if let Some((hit, file)) = install_file {
+            self.install_cf_mod(ctx, hit, Some(file));
+        }
+    }
+
     fn mods_installed_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let instance = config::instance_dir(&self.prefs.version);
         let mut toggle: Option<(String, bool)> = None;
@@ -2790,7 +3279,7 @@ impl NoirApp {
             card(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "No mods in this instance yet. Press PLAY with Fabric on to install the FPS mods, or browse Modrinth.",
+                        "No mods in this instance yet. Press PLAY with Fabric or Quilt to install the FPS mods, or add mods from the Browse tab (Modrinth or CurseForge).",
                     )
                     .size(13.0)
                     .color(MUTED),
@@ -3763,6 +4252,9 @@ impl NoirApp {
         let mut open_url: Option<String> = None;
         let mut do_sync_now = false;
         let mut do_repair = false;
+        let mut do_save_cf_key = false;
+        let mut do_clear_cf_key = false;
+        let mut do_open_key_page = false;
 
         card(ui, |ui| {
             section_label(ui, "LAUNCHER LINK");
@@ -3887,11 +4379,20 @@ impl NoirApp {
                     open_versions = true;
                 }
             });
-            ui.label(
-                RichText::new(format!("Loader: {}", loader_label(self.prefs.fabric)))
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Loader").color(MUTED).size(13.0));
+                let current = active_loader(&self.prefs);
+                egui::ComboBox::from_id_salt("settings_loader")
+                    .selected_text(loader_label(current))
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        for option in Loader::ALL {
+                            if ui.selectable_label(current == option, option.label()).clicked() {
+                                set_loader(&mut self.prefs, option);
+                            }
+                        }
+                    });
+            });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Window size").color(MUTED).size(13.0));
@@ -3965,6 +4466,66 @@ impl NoirApp {
         ui.add_space(14.0);
 
         card(ui, |ui| {
+            section_label(ui, "CURSEFORGE API KEY");
+            ui.add_space(4.0);
+            let (state, color) = if curseforge::key_from_env() {
+                (
+                    "CurseForge key: using CURSEFORGE_API_KEY from the environment.".to_owned(),
+                    GREEN,
+                )
+            } else if curseforge::has_key() {
+                (
+                    format!(
+                        "CurseForge key: saved at {}.",
+                        curseforge::key_file_path().display()
+                    ),
+                    GREEN,
+                )
+            } else {
+                (
+                    "CurseForge key: not set. Browsing and installing from CurseForge needs a free API key."
+                        .to_owned(),
+                    MUTED,
+                )
+            };
+            ui.label(RichText::new(state).size(12.5).color(color));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.cf_key_input)
+                        .password(true)
+                        .hint_text("Paste your CurseForge API key")
+                        .desired_width(320.0),
+                );
+                if secondary_button(ui, "Save key") {
+                    do_save_cf_key = true;
+                }
+                if secondary_button(ui, "Clear key") {
+                    do_clear_cf_key = true;
+                }
+                if small_button(ui, "Get free key") {
+                    do_open_key_page = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Create a key at console.curseforge.com. The key stays on this computer in curseforge.key and is never shown in logs.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+            if let Some((message, is_error)) = &self.cf_key_message {
+                ui.label(
+                    RichText::new(message)
+                        .size(12.5)
+                        .color(if *is_error { RED } else { GREEN }),
+                );
+            }
+        });
+
+        ui.add_space(14.0);
+
+        card(ui, |ui| {
             section_label(ui, "THIS COMPUTER");
             path_row(
                 ui,
@@ -4016,6 +4577,28 @@ impl NoirApp {
             self.cosmetics_error = None;
             self.fetch_cosmetics(ctx);
         }
+        if do_save_cf_key {
+            match curseforge::save_key(&self.cf_key_input) {
+                Ok(()) => {
+                    self.cf_key_input.clear();
+                    self.cf_key_message =
+                        Some(("CurseForge API key saved.".to_owned(), false));
+                }
+                Err(error) => self.cf_key_message = Some((error.to_string(), true)),
+            }
+        }
+        if do_clear_cf_key {
+            match curseforge::clear_key() {
+                Ok(()) => {
+                    self.cf_key_message =
+                        Some(("Saved CurseForge API key removed.".to_owned(), false));
+                }
+                Err(error) => self.cf_key_message = Some((error.to_string(), true)),
+            }
+        }
+        if do_open_key_page {
+            api::open_browser(curseforge::KEY_URL);
+        }
         if do_repair {
             self.repair_game(ctx);
             self.tab = Tab::Home;
@@ -4066,7 +4649,9 @@ impl NoirApp {
         }
 
         if self.tab == Tab::Mods
+            && !self.mod_curseforge
             && !self.mod_searching
+            && active_loader(&self.prefs).supports_mods()
             && (!self.mod_searched || self.mod_results_version != self.prefs.version)
         {
             self.start_mod_search(ctx);
@@ -5048,6 +5633,7 @@ mod tests {
             api_url: "https://noir.example.com".into(),
             version: "1.8.9".into(),
             fabric: false,
+            loader: "forge".into(),
             jvm_args: "-XX:+UseG1GC".into(),
             window_width: 1280,
             window_height: 720,
@@ -5063,6 +5649,8 @@ mod tests {
         assert_eq!(empty.memory, "2G");
         assert_eq!(empty.version, config::DEFAULT_MC_VERSION);
         assert!(empty.fabric);
+        assert!(empty.loader.is_empty());
+        assert_eq!(active_loader(&empty), Loader::Fabric);
         assert_eq!(empty.window_width, 0);
         assert!(empty.mod_auto_update);
         assert!(empty.show_log);
@@ -5180,6 +5768,19 @@ mod tests {
             profiles: ModProfiles::default(),
             profile_name: String::new(),
             profile_code_in: String::new(),
+            mod_curseforge: false,
+            cf_results: Vec::new(),
+            cf_results_error: None,
+            cf_search_rx: None,
+            cf_searching: false,
+            cf_searched: false,
+            cf_open_mod: None,
+            cf_files: Vec::new(),
+            cf_files_loading: false,
+            cf_files_error: None,
+            cf_files_rx: None,
+            cf_key_input: String::new(),
+            cf_key_message: None,
             skin_library: SkinLibrary::default(),
             skin_player_input: String::new(),
             skin_name_input: String::new(),
@@ -5239,6 +5840,68 @@ mod tests {
     }
 
     #[test]
+    fn loader_choice_drives_labels_and_compat_fabric_flag() {
+        let mut prefs = Prefs::default();
+        assert_eq!(active_loader(&prefs), Loader::Fabric);
+        assert_eq!(loader_label(Loader::Forge), "Forge");
+        assert_eq!(loader_label(Loader::Quilt), "Quilt Loader + FPS mods");
+        set_loader(&mut prefs, Loader::NeoForge);
+        assert_eq!(prefs.loader, "neoforge");
+        assert!(prefs.fabric);
+        assert_eq!(loader_label(active_loader(&prefs)), "NeoForge");
+        set_loader(&mut prefs, Loader::Vanilla);
+        assert_eq!(active_loader(&prefs), Loader::Vanilla);
+        assert!(!prefs.fabric);
+        prefs.loader = String::new();
+        assert_eq!(active_loader(&prefs), Loader::Vanilla);
+        prefs.fabric = true;
+        assert_eq!(active_loader(&prefs), Loader::Fabric);
+    }
+
+    #[test]
+    fn vanilla_mods_page_asks_for_a_loader() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Mods, None);
+        set_loader(&mut app.prefs, Loader::Vanilla);
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("Choose a mod loader first"));
+        assert!(!text.contains("No mods found"));
+    }
+
+    #[test]
+    fn curseforge_source_renders_switch_and_prompt() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Mods, None);
+        app.mod_curseforge = true;
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("Source"));
+        assert!(text.contains("Press Search to browse CurseForge mods."));
+        assert!(text.contains("from CurseForge"));
+    }
+
+    #[test]
+    fn version_page_shows_more_than_four_hundred_versions() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Versions, None);
+        app.versions = (0..450)
+            .map(|index| VersionEntry {
+                id: format!("1.0.{index}"),
+                version_type: "release".into(),
+                url: String::new(),
+            })
+            .collect();
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("1.0.449"));
+        assert!(!text.contains("Showing 400"));
+    }
+
+    #[test]
     fn every_tab_renders_without_an_account() {
         for tab in [
             Tab::Home,
@@ -5272,7 +5935,9 @@ mod tests {
                     assert!(text.contains("Java 21 or newer"));
                 }
                 Tab::Mods => {
-                    assert!(text.contains("Browse Modrinth"));
+                    assert!(text.contains("Browse Mods"));
+                    assert!(text.contains("Modrinth"));
+                    assert!(text.contains("CurseForge"));
                     assert!(text.contains("Installed"));
                     assert!(text.contains("Profiles"));
                     assert!(text.contains("No mods found"));
@@ -5298,6 +5963,8 @@ mod tests {
                     assert!(text.contains("Repair game files"));
                     assert!(text.contains("Window size"));
                     assert!(text.contains("JVM arguments"));
+                    assert!(text.contains("CURSEFORGE API KEY"));
+                    assert!(text.contains("Forge"));
                 }
             }
         }

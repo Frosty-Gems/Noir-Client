@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use noir_launcher::{actions, api, config, minecraft, mods, server, skins};
+use noir_launcher::{actions, api, config, curseforge, loader::Loader, minecraft, mods, server, skins};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Set up Minecraft + Fabric and start the game
+    /// Set up Minecraft with a mod loader and start the game
     Play(PlayArgs),
     /// Link this computer to a Noir web account
     Login(LoginArgs),
@@ -25,7 +25,7 @@ enum Commands {
     Cosmetics(CosmeticsArgs),
     /// List your hosted Noir servers
     Servers(ServersArgs),
-    /// Browse, install, and update Modrinth mods
+    /// Browse, install, and update mods from Modrinth or CurseForge
     Mods(ModsArgs),
     /// Manage the skin library and skins/capes on a Minecraft account
     Skins(SkinsArgs),
@@ -55,10 +55,10 @@ struct PlayArgs {
     /// Minecraft version (any version in Mojang's manifest)
     #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
     version: String,
-    /// Fabric Loader version
-    #[arg(long, default_value = config::DEFAULT_FABRIC_LOADER)]
-    fabric_loader: String,
-    /// Start vanilla without Fabric or mods
+    /// Mod loader: fabric, quilt, forge, neoforge, or vanilla
+    #[arg(long, default_value = "fabric")]
+    loader: String,
+    /// Start vanilla without a mod loader or mods
     #[arg(long)]
     vanilla: bool,
     /// Game directory (default: <noir root>/instances/<version>)
@@ -99,13 +99,19 @@ struct ModsArgs {
 
 #[derive(Debug, Subcommand)]
 enum ModsCommand {
-    /// Search Modrinth for Fabric mods
+    /// Search Modrinth or CurseForge for mods
     Search {
         /// Search words (empty lists the most popular)
         query: String,
         /// Minecraft version to match
         #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
         version: String,
+        /// modrinth or curseforge
+        #[arg(long, default_value = "modrinth")]
+        source: String,
+        /// fabric, quilt, forge, or neoforge
+        #[arg(long, default_value = "fabric")]
+        loader: String,
         /// Modrinth category, for example optimization
         #[arg(long, default_value = "all")]
         category: String,
@@ -120,12 +126,18 @@ enum ModsCommand {
         #[arg(long)]
         game_dir: Option<PathBuf>,
     },
-    /// Install the newest compatible build of a Modrinth project
+    /// Install the newest compatible build of a Modrinth project or CurseForge mod
     Install {
-        /// Modrinth slug or project id, for example sodium
+        /// Modrinth slug or project id (for example sodium), or a numeric CurseForge mod id
         project: String,
         #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
         version: String,
+        /// modrinth or curseforge
+        #[arg(long, default_value = "modrinth")]
+        source: String,
+        /// fabric, quilt, forge, or neoforge
+        #[arg(long, default_value = "fabric")]
+        loader: String,
         #[arg(long)]
         game_dir: Option<PathBuf>,
     },
@@ -271,17 +283,23 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
         println!("Using Minecraft access token from NOIR_MC_ACCESS_TOKEN.");
     }
 
+    let loader = if args.vanilla {
+        Loader::Vanilla
+    } else {
+        Loader::parse(&args.loader).with_context(|| {
+            format!(
+                "Unknown loader `{}`. Use fabric, quilt, forge, neoforge, or vanilla.",
+                args.loader
+            )
+        })?
+    };
     let download_client = config::build_http_client(Duration::from_secs(180))?;
     let plan = minecraft::prepare(
         &download_client,
         &game_dir,
         &args.version,
-        if args.vanilla {
-            None
-        } else {
-            Some(args.fabric_loader.as_str())
-        },
-        !args.skip_mods,
+        loader,
+        !args.skip_mods && loader.supports_mods(),
         &auth,
         &memory,
         args.server.as_deref(),
@@ -353,11 +371,41 @@ fn cmd_mods(args: ModsArgs) -> Result<()> {
         ModsCommand::Search {
             query,
             version,
+            source,
+            loader,
             category,
             sort,
         } => {
+            let source = source.trim().to_ascii_lowercase();
+            let loader = Loader::parse(&loader)
+                .filter(|loader| loader.supports_mods())
+                .with_context(|| format!("Unknown mod loader `{loader}`. Use fabric, quilt, forge, or neoforge."))?;
             let client = config::build_http_client(Duration::from_secs(30))?;
-            let hits = mods::search_mods(&client, &query, &version, &category, &sort)?;
+            if source == "curseforge" {
+                let loader_key = loader.key();
+                let hits = curseforge::search_mods(&client, &query, &version, loader_key, &sort)?;
+                if hits.is_empty() {
+                    println!("No CurseForge mods found.");
+                    return Ok(());
+                }
+                for hit in &hits {
+                    let author = hit.author_names();
+                    println!(
+                        "{}  [id {}]  {} {} downloads",
+                        hit.name,
+                        hit.id,
+                        if author.is_empty() { String::new() } else { format!("by {author},") },
+                        hit.download_count
+                    );
+                    println!("    {}", truncate_text(&hit.summary, 110));
+                }
+                return Ok(());
+            }
+            if source != "modrinth" {
+                bail!("Unknown mod source `{source}`. Use modrinth or curseforge.");
+            }
+            let loader_key = loader.modrinth().unwrap_or("fabric");
+            let hits = mods::search_mods(&client, &query, &version, loader_key, &category, &sort)?;
             if hits.is_empty() {
                 println!("No mods found.");
                 return Ok(());
@@ -393,12 +441,28 @@ fn cmd_mods(args: ModsArgs) -> Result<()> {
         ModsCommand::Install {
             project,
             version,
+            source,
+            loader,
             game_dir,
         } => {
+            let source = source.trim().to_ascii_lowercase();
+            let loader = Loader::parse(&loader)
+                .filter(|loader| loader.supports_mods())
+                .with_context(|| format!("Unknown mod loader `{loader}`. Use fabric, quilt, forge, or neoforge."))?;
             let dir = instance_game_dir(&version, game_dir.as_ref());
             std::fs::create_dir_all(&dir)?;
             let client = config::build_http_client(Duration::from_secs(180))?;
-            let install = mods::install_latest(&client, &dir, &project, &version)?;
+            let install = if source == "curseforge" {
+                let mod_id: u32 = project
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("CurseForge uses a numeric mod id, not `{project}`. Find it in the mod's CurseForge page URL."))?;
+                curseforge::install_latest(&client, &dir, mod_id, &version, loader.key())?
+            } else if source == "modrinth" {
+                mods::install_latest(&client, &dir, &project, &version, loader.modrinth().unwrap_or("fabric"))?
+            } else {
+                bail!("Unknown mod source `{source}`. Use modrinth or curseforge.");
+            };
             println!(
                 "{} {} -> {}",
                 install.name,

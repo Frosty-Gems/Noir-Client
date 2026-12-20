@@ -173,14 +173,23 @@ pub const MOD_SORTS: &[(&str, &str)] = &[
     ("follows", "Followers"),
 ];
 
-/// Search Modrinth for Fabric mods that match a Minecraft version and category.
+/// Search Modrinth for mods that match a loader, a Minecraft version, and a category.
+/// `loader` is `fabric`, `quilt`, `forge`, or `neoforge`.
 pub fn search_mods(
     client: &Client,
     query: &str,
     mc_version: &str,
+    loader: &str,
     category: &str,
     sort: &str,
 ) -> Result<Vec<ModSearchHit>> {
+    let loader = match loader.trim().to_ascii_lowercase().as_str() {
+        "fabric" => "fabric",
+        "quilt" => "quilt",
+        "forge" => "forge",
+        "neoforge" => "neoforge",
+        other => bail!("Unknown mod loader `{other}`. Use fabric, quilt, forge, or neoforge."),
+    };
     let sort = if MOD_SORTS.iter().any(|(key, _)| *key == sort) {
         sort
     } else {
@@ -191,7 +200,10 @@ pub fn search_mods(
     } else {
         "all"
     };
-    let mut facets: Vec<String> = vec!["[\"project_type:mod\"]".to_owned(), "[\"categories:fabric\"]".to_owned()];
+    let mut facets: Vec<String> = vec![
+        "[\"project_type:mod\"]".to_owned(),
+        format!("[\"categories:{loader}\"]"),
+    ];
     if !mc_version.trim().is_empty() {
         facets.push(format!("[\"versions:{}\"]", mc_version.trim()));
     }
@@ -225,12 +237,20 @@ pub fn search_mods(
     Ok(parsed.hits)
 }
 
-/// List the files Modrinth has for a project, newest first, for the given version.
+/// List the files Modrinth has for a project, newest first, for the given version and loader.
 pub fn list_project_versions(
     client: &Client,
     project_id: &str,
     mc_version: &str,
+    loader: &str,
 ) -> Result<Vec<ProjectVersion>> {
+    let loader = match loader.trim().to_ascii_lowercase().as_str() {
+        "fabric" => "fabric",
+        "quilt" => "quilt",
+        "forge" => "forge",
+        "neoforge" => "neoforge",
+        other => bail!("Unknown mod loader `{other}`. Use fabric, quilt, forge, or neoforge."),
+    };
     let project_id = project_id.trim();
     if project_id.is_empty()
         || !project_id
@@ -239,7 +259,7 @@ pub fn list_project_versions(
     {
         bail!("Invalid Modrinth project id `{project_id}`.");
     }
-    let loaders = "[\"fabric\"]".to_owned();
+    let loaders = format!("[\"{loader}\"]");
     let game_versions = format!("[\"{}\"]", mc_version.trim());
     let response = client
         .get(format!("https://api.modrinth.com/v2/project/{project_id}/version"))
@@ -276,7 +296,7 @@ fn project_title(client: &Client, slug: &str) -> Option<String> {
 }
 
 /// Check that a file name from a remote API is a plain `.jar` name.
-fn safe_jar_filename(filename: &str) -> Result<&str> {
+pub(crate) fn safe_jar_filename(filename: &str) -> Result<&str> {
     let filename = filename.trim();
     if filename.is_empty()
         || !filename.to_ascii_lowercase().ends_with(".jar")
@@ -342,7 +362,7 @@ fn install_modrinth_file(
 }
 
 fn install_one(client: &Client, mods_dir: &Path, slug: &str, mc_version: &str) -> Result<ModInstall> {
-    let versions = list_project_versions(client, slug, mc_version)?;
+    let versions = list_project_versions(client, slug, mc_version, "fabric")?;
     let version = versions.first().with_context(|| {
         format!("No Fabric build of {slug} is available for Minecraft {mc_version}")
     })?;
@@ -372,32 +392,36 @@ pub fn install_fps_mods(
 // Installed mods and metadata
 // ---------------------------------------------------------------------------
 
+/// Information saved for each mod this launcher installed (Modrinth or CurseForge).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-struct ModMeta {
+pub(crate) struct ModMeta {
     #[serde(default)]
-    project_id: String,
+    pub(crate) project_id: String,
     #[serde(default)]
-    slug: String,
+    pub(crate) slug: String,
     #[serde(default)]
-    title: String,
+    pub(crate) title: String,
     #[serde(default)]
-    version_number: String,
+    pub(crate) version_number: String,
     #[serde(default)]
-    version_id: String,
+    pub(crate) version_id: String,
+    /// `modrinth` or `curseforge`.
+    #[serde(default)]
+    pub(crate) source: String,
 }
 
 fn metadata_path(game_dir: &Path) -> PathBuf {
     game_dir.join("noir-mods.json")
 }
 
-fn load_meta(game_dir: &Path) -> HashMap<String, ModMeta> {
+pub(crate) fn load_meta(game_dir: &Path) -> HashMap<String, ModMeta> {
     fs::read_to_string(metadata_path(game_dir))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
-fn save_meta(game_dir: &Path, meta: &HashMap<String, ModMeta>) -> Result<()> {
+pub(crate) fn save_meta(game_dir: &Path, meta: &HashMap<String, ModMeta>) -> Result<()> {
     let path = metadata_path(game_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -425,7 +449,7 @@ fn strip_disabled(filename: &str) -> (&str, bool) {
     }
 }
 
-fn mod_file_path(mods_dir: &Path, filename: &str, enabled: bool) -> PathBuf {
+pub(crate) fn mod_file_path(mods_dir: &Path, filename: &str, enabled: bool) -> PathBuf {
     if enabled {
         mods_dir.join(filename)
     } else {
@@ -593,6 +617,7 @@ pub fn install_project_version(
             title: title.to_owned(),
             version_number: version.version_number.clone(),
             version_id: version.id.clone(),
+            source: "modrinth".to_owned(),
         },
     );
     save_meta(game_dir, &meta)?;
@@ -605,11 +630,14 @@ pub fn install_latest(
     game_dir: &Path,
     project: &str,
     mc_version: &str,
+    loader: &str,
 ) -> Result<ModInstall> {
     let project = project.trim();
-    let versions = list_project_versions(client, project, mc_version)?;
+    let versions = list_project_versions(client, project, mc_version, loader)?;
     let version = versions.first().with_context(|| {
-        format!("No Fabric build of {project} is available for Minecraft {mc_version}")
+        format!(
+            "No {loader} build of {project} is available for Minecraft {mc_version}"
+        )
     })?;
     let title = project_title(client, project).unwrap_or_else(|| project.to_owned());
     let project_id = if version.project_id.is_empty() {
@@ -735,6 +763,7 @@ pub fn update_all_mods(client: &Client, game_dir: &Path) -> Result<Vec<ModInstal
                 title: title.clone(),
                 version_number: hit.version_number.clone(),
                 version_id: hit.id.clone(),
+                source: "modrinth".to_owned(),
             },
         );
         updated.push(ModInstall {

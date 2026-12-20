@@ -4,7 +4,7 @@ Noir is a Minecraft Java client stack with three parts. The launcher runs any ve
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Launcher | `launcher/` | Rust desktop app (`noir-launcher`) and CLI (`noir`). Installs Minecraft (any version) and Fabric (when available) from official sources, browses and manages Modrinth mods, keeps a skin library, hosts a Minecraft server on this PC, downloads the FPS mods, installs the Noir mod, and starts the game. |
+| Launcher | `launcher/` | Rust desktop app (`noir-launcher`) and CLI (`noir`). Installs Minecraft (any version in Mojang's manifest) with Fabric, Quilt, Forge, NeoForge, or Vanilla from official sources, browses and installs mods from Modrinth and CurseForge, keeps a skin library, hosts a Minecraft server on this PC, downloads the FPS mods on Fabric/Quilt, installs the Noir mod, and starts the game. |
 | Game mod | `mod/` | Fabric client mod in Java 21. Adds FPS presets (`K` key), an FPS HUD, and particle cosmetics. |
 | Web service and panel | `api/` | Node 24 TypeScript service with SQLite, plus a static dashboard. Accounts, launcher device linking, cosmetics store, and Minecraft server hosting. |
 
@@ -16,7 +16,7 @@ All code here is original. It does not use Feather Client code, leaked builds, o
 
 **Works and was checked**
 
-- Launcher CLI and desktop app build, and pass 39 unit tests. The launcher lists every Minecraft version from Mojang's manifest and gives each version its own instance folder (`instances/<version>`). It picks the Java the version needs (8, 17, or 21), finds an installed copy, and downloads a private Adoptium Temurin JRE when none is found. Old versions start as vanilla with `-Djava.library.path` and `--server`/`--port`; Fabric + FPS mods are added when Fabric supports the version. Checked on Linux: a real `noir play --version 1.8.9 --vanilla --prepare-only` run downloaded the 1.8.9 files and Temurin JRE 8 automatically, built the old-style command, and skipped mods. Earlier real runs covered 1.21.4 with Fabric (4,041 assets, 79 classpath entries, 10 Modrinth jars plus the Noir mod). The desktop tabs (Home, Versions, Mods, Skins, Cosmetics, Servers, Settings) are rendered headless in tests, both signed out and with sample data. On Windows on 2026-12-20 the new pieces were checked from the CLI and tests: Modrinth search returned live results, `noir skins add Notch` downloaded the real Mojang skin into the library, `noir host create` downloaded the 1.8.9 server jar, and a real local 1.8.9 server started with Java 8, reached `Done`, answered a `list` console command, and stopped cleanly.
+- Launcher CLI and desktop app build, and pass 50 unit tests. The launcher lists every Minecraft version from Mojang's manifest (all shown on the Versions page) and gives each version its own instance folder (`instances/<version>`). It picks the Java the version needs (8, 17, or 21), finds an installed copy, and downloads a private Adoptium Temurin JRE when none is found. Old versions start as vanilla with `-Djava.library.path` and `--server`/`--port`; Fabric + FPS mods are added when Fabric supports the version. Checked on Linux: a real `noir play --version 1.8.9 --vanilla --prepare-only` run downloaded the 1.8.9 files and Temurin JRE 8 automatically, built the old-style command, and skipped mods. Earlier real runs covered 1.21.4 with Fabric (4,041 assets, 79 classpath entries, 10 Modrinth jars plus the Noir mod). The desktop tabs (Home, Versions, Mods, Skins, Cosmetics, Servers, Settings) are rendered headless in tests, both signed out and with sample data. On Windows on 2026-12-20 the new pieces were checked from the CLI and tests: Modrinth search returned live results, `noir skins add Notch` downloaded the real Mojang skin into the library, `noir host create` downloaded the 1.8.9 server jar, and a real local 1.8.9 server started with Java 8, reached `Done`, answered a `list` console command, and stopped cleanly.
 - A real `noir play` reached Fabric Loader with 69 mods loaded, including `noir-client 0.1.0`, and set the game user. It stopped at window creation because the test machine has no display (GLFW error).
 - Fabric mod builds to `mod/build/libs/noir-client-0.1.0.jar`.
 - API tests pass (7 tests).
@@ -83,9 +83,14 @@ cargo build --release
 # CLI:
 ./target/release/noir play --username DevTester          # offline development account
 ./target/release/noir play --version 1.8.9 --vanilla    # any version, vanilla
+./target/release/noir play --version 1.20.1 --loader forge --prepare-only
+./target/release/noir play --version 1.21.4 --loader quilt   # fabric, quilt, forge, neoforge, vanilla
 ./target/release/noir play --prepare-only --username Dev # download and print the plan only
-./target/release/noir mods search sodium --version 1.21.4 # browse Modrinth
+./target/release/noir mods search sodium --version 1.21.4 # browse Modrinth (Fabric by default)
+./target/release/noir mods search jei --version 1.20.1 --loader forge
+./target/release/noir mods search jei --source curseforge --version 1.20.1 --loader forge  # needs CURSEFORGE_API_KEY
 ./target/release/noir mods install sodium --version 1.21.4
+./target/release/noir mods install 238222 --source curseforge --version 1.20.1 --loader forge
 ./target/release/noir mods list --version 1.21.4
 ./target/release/noir mods update --version 1.21.4
 ./target/release/noir skins add Notch --model auto      # skin from Mojang into the library
@@ -103,21 +108,23 @@ cargo build --release
 
 The layout follows modern launchers such as Feather: a slim sidebar, a top bar with the account chip, a Home hero with the big **PLAY** button, and a full version browser.
 
-- **Home**: a hero banner with the selected version, loader, and the big **PLAY** button. Below it: the game version card (with a **Fabric + FPS mods** switch and **Choose version**), an optional server address, username, memory, and the launch log. **PLAY** syncs the equipped cosmetic when linked, checks Modrinth for mod updates when enabled, installs the files for the chosen version with the saved JVM arguments and window size, and starts Minecraft on a background thread so the window stays responsive. If a launch fails, an error card lists what to try and offers **Copy log** and **Open game folder**.
-- **Versions**: every Minecraft version from Mojang's manifest (about 900), with filter chips (All, Releases, Snapshots, Old beta, Old alpha) and a search box. Click a version to select it, or press **Play this version**. Each entry shows the type and the Java it needs. Fabric + FPS mods are added when Fabric supports the version; other versions start vanilla.
-- **Mods**: three tabs. **Browse Modrinth**: search Fabric mods for the selected Minecraft version, filter by category, sort, open the version list of a project, and install a version (SHA-512 checked) or the latest build. **Installed**: enable/disable mods (`.jar.disabled`), remove mods, add your own `.jar` file, and press **Update from Modrinth**. **Profiles**: save the current on/off mod set as a named profile, apply a profile in one click, copy a share code (`noir1:...`), or import a code from someone else.
+- **Home**: a hero banner with the selected version, loader, and the big **PLAY** button. Below it: the game version card (with a loader menu: Fabric + FPS mods, Quilt Loader + FPS mods, Forge, NeoForge, or Vanilla, plus **Choose version**), an optional server address, username, memory, and the launch log. **PLAY** syncs the equipped cosmetic when linked, checks Modrinth for mod updates when enabled, installs the files for the chosen version with the saved JVM arguments and window size, and starts Minecraft on a background thread so the window stays responsive. If a launch fails, an error card lists what to try and offers **Copy log** and **Open game folder**.
+- **Versions**: every Minecraft version from Mojang's manifest (about 900, all shown), with filter chips (All, Releases, Snapshots, Old beta, Old alpha) and a search box. Click a version to select it, or press **Play this version**. Each entry shows the type and the Java it needs. Fabric and Quilt add the FPS mods when a build exists for the version; Forge and NeoForge install their loader and keep your own mods; Vanilla starts without mods. If a selected loader has no build for a version, the launcher says so in the log and starts vanilla.
+- **Mods**: three tabs. **Browse Mods**: pick the source **Modrinth** or **CurseForge**, search mods for your chosen loader (Fabric, Quilt, Forge, NeoForge) and Minecraft version, sort, open the version/file list of a project, and install a file or the latest build. Modrinth files are SHA-512 checked and CurseForge files are SHA-1 checked. CurseForge needs a free API key (see Settings); without a key the page explains how to get one. Vanilla has no mod loader, so the page asks you to choose one. **Installed**: enable/disable mods (`.jar.disabled`), remove mods, add your own `.jar` file, and press **Update from Modrinth** (updates Modrinth mods only). **Profiles**: save the current on/off mod set as a named profile, apply a profile in one click, copy a share code (`noir1:...`), or import a code from someone else.
 - **Skins**: a skin library saved in `<noir root>/skins`. Add a skin by Minecraft player name (Mojang profile API) or from a local 64x64/64x32 PNG file, pick Classic, Slim, or Auto, see a 2D front preview drawn from the PNG pixels, set the active skin, and delete skins. **Apply to Minecraft account** uploads the selected skin with `NOIR_MC_ACCESS_TOKEN`. The **Capes** card lists the account's capes and can equip or remove one with the same token.
 - **Cosmetics**: the cosmetics you own, with a preview and the equipped item. Refresh re-reads them from the API. Buy or equip items in the web panel.
 - **Servers**: two tabs. **Noir hosted**: your hosted servers with status, address (with Copy), and **Join** for online servers. **This PC (local)**: create a Minecraft server in `<noir root>/local-servers/<name>` with the official Mojang server jar for the chosen version (EULA box, port, RAM, slots, MOTD, online-mode switch), then **Start**, **Stop**, **Join** when it is ready, type console commands, **Open folder**, or delete it (two clicks). The server runs while the launcher is open; offline launcher accounts can join because online mode is off by default.
-- **Settings**: account link with a device code (opens the browser, the window updates by itself), **Sign out**, web panel URL, game settings (version, window size, extra JVM arguments, mod auto-update, show launch log, debug mode, **Repair game files** which checks every file for the version and downloads missing or damaged ones again), and local file paths. The token is never shown in the window.
+- **Settings**: account link with a device code (opens the browser, the window updates by itself), **Sign out**, game settings (version, loader menu, window size, extra JVM arguments, mod auto-update, show launch log, debug mode, **Repair game files** which checks every file for the version and downloads missing or damaged ones again), a **CurseForge API key** card (paste a key from https://console.curseforge.com/, saved to `<noir root>/curseforge.key`, masked on screen and never written to logs), and local file paths. The token and the CurseForge key are never shown in the window.
 - Play works without an account. Cosmetics and Servers need a linked account.
-- Window settings (username, memory, server, API URL, version, Fabric switch) are saved to `~/.noir/launcher.json`. They are not secret.
+- Window settings (username, memory, server, API URL, version, loader) are saved to `~/.noir/launcher.json`. They are not secret. The old `fabric` flag is still written for compatibility.
 
 #### CLI and shared details
 
 - Game directory: one folder per version, `~/.noir/instances/<version>` (or `$NOIR_HOME/instances/<version>`, or `--game-dir PATH`). Each version keeps its own mods, worlds, and config, so versions do not mix. Account data: `~/.noir/account.json`, mode `0600` on Unix.
 - API URL: `--api URL`, then `NOIR_API_URL`, then the saved login URL, then `http://localhost:3000`.
-- `--version <id>` picks any version from Mojang's manifest. `--vanilla` starts without Fabric or mods. When Fabric is not available for a version, the launcher falls back to vanilla and says so in the log.
+- `--version <id>` picks any version from Mojang's manifest. `--loader fabric|quilt|forge|neoforge|vanilla` picks the mod loader (default `fabric`); `--vanilla` is the same as `--loader vanilla`. When the chosen loader is not available for a version, the launcher falls back to vanilla and says so in the log. Forge and NeoForge failures stop the launch with the installer output because the game cannot start without that loader.
+- CurseForge: set `CURSEFORGE_API_KEY` (wins) or save a key in `<noir root>/curseforge.key` from Settings, or in the CLI with `--source curseforge`. The CLI uses a numeric CurseForge mod id for installs.
+- Forge and NeoForge: the launcher downloads the official installer jar into `<instance>/installers/`, runs it once with `-Djava.awt.headless=true -jar <installer> --installClient <instance>` using the Java that version needs, and then reuses the generated `versions/<loader-profile>/` JSON. The seed `launcher_profiles.json` is created empty because the installer expects it.
 - `--server HOST:PORT` launches with `--quickPlayMultiplayer` on 1.20+, and with `--server`/`--port` on older versions.
 - `--skip-mods` skips Modrinth and the Noir mod. `--memory 4G` changes the Java heap.
 - Real account tokens: set `NOIR_MC_ACCESS_TOKEN` and `NOIR_MC_UUID`. There is no Microsoft OAuth flow yet, so this is a manual escape hatch, not a finished login.
@@ -125,9 +132,10 @@ The layout follows modern launchers such as Feather: a slim sidebar, a top bar w
 #### What `play` downloads
 
 - Minecraft 1.21.4 client jar, libraries, natives, and asset index from Mojang's official URLs, with SHA-1/size checks.
-- Fabric Loader 0.20.1 and its libraries from `meta.fabricmc.net` / `maven.fabricmc.net` (only when Fabric supports the chosen version).
-- FPS mods for the chosen version from Modrinth, with SHA-512 checks, when Fabric is used: Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, plus Fabric API and Cloth Config (needed by More Culling).
+- Fabric Loader 0.20.1 and its libraries from `meta.fabricmc.net` / `maven.fabricmc.net`, Quilt Loader (newest build) and its libraries from `meta.quiltmc.org` / `maven.quiltmc.org`, or Forge/NeoForge from `maven.minecraftforge.net` / `maven.neoforged.net` (Forge version from the official promotions list, NeoForge from Maven metadata; NeoForge supports Minecraft 1.20.2 and newer).
+- FPS mods for the chosen version from Modrinth, with SHA-512 checks, when Fabric or Quilt is used: Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, plus Fabric API and Cloth Config (needed by More Culling). Forge and NeoForge skip this automatic set and keep the mods you add from the Mods page.
 - The embedded Noir Client mod (`launcher/assets/noir-client-0.1.0.jar`). The 14 KB jar is built from `mod/`.
+- Mods installed from the Mods page or CLI: Modrinth files from the Modrinth CDN (with `noir-mods.json` metadata), and CurseForge files from the CurseForge API / `mediafilez.forgecdn.net` fallback.
 
 Fabric libraries replace vanilla copies of the same Maven `group:artifact` (for example ASM 9.10.1 instead of vanilla ASM 9.6), because Fabric Loader 0.20.1 rejects duplicate ASM classes on the classpath.
 
@@ -203,7 +211,7 @@ All JSON. Errors are `{ "error": "code", "message": "text" }`. Web sessions use 
 ## Project layout
 
 ```text
-launcher/        Rust crate: CLI, config, API client, Modrinth mods, skins, local servers, Minecraft/Fabric launch, egui desktop GUI
+launcher/        Rust crate: CLI, config, API client, loaders (Fabric/Quilt/Forge/NeoForge), Modrinth and CurseForge mods, skins, local servers, Minecraft launch, egui desktop GUI
   assets/        Embedded Noir mod jar
 mod/             Fabric 1.21.4 client mod (Java)
 api/             Node 24 TypeScript service
@@ -214,7 +222,7 @@ api/             Node 24 TypeScript service
 
 ## Design notes
 
-- The loader downloads from official Mojang/Fabric endpoints and Modrinth's CDN; it never redistributes game jars or mod jars (the embedded Noir jar is our own).
+- The loader downloads from official Mojang, Fabric, Quilt, Forge, and NeoForge endpoints plus Modrinth's CDN and the CurseForge API; it never redistributes game jars or mod jars (the embedded Noir jar is our own).
 - Store prices are read from the database, not from the browser. Fulfilment is one SQLite transaction that marks the order paid and inserts the entitlement, so replaying a webhook does not duplicate an entitlement.
 - Server creation requires an explicit EULA checkbox and writes `eula=true`. Deletion refuses while a server process is running. Each start refreshes `server.properties` from the database row.
 - The API uses Node's built-in SQLite, `fetch`, crypto, and HTTP server. There are no runtime npm packages.
@@ -227,4 +235,5 @@ api/             Node 24 TypeScript service
 - `api`: `node --test test/api.test.ts` — 7 passed.
 - Browser: registration, demo purchase, equip, launcher code link (with the real Rust binary and `noir cosmetics`), real server create/start/stop/delete.
 - 2026-12-20 (Windows, from the Feather merge): `cargo test` — 39 passed; `cargo check --all-targets` — clean. Real CLI runs: `noir mods search sodium --version 1.21.4` returned live Modrinth hits; `noir skins add Notch` saved the real Mojang skin; `noir host create "Test World" --version 1.8.9 --eula` downloaded the 1.8.9 server jar; a real `LocalServerProcess` start reached `Done (2.420s)`, answered `list` with `There are 0/10 players online`, and stopped cleanly. `cargo build --release` — pass.
-- Not checked: the game window itself, live Stripe payments, a remote multi-user deployment, the new desktop pages on screen, skin upload and capes against a live Minecraft token, and Modrinth install/update against a real account (covered by unit tests and hash-checked code paths only).
+- 2026-12-20 (loaders and CurseForge, Windows): `cargo test` — 50 passed; `cargo build --release` — pass. Real CLI `--prepare-only` runs in temp `NOIR_HOME` folders: Forge 1.20.1 (47.4.32 installer ran headless, BootstrapLauncher, 94 classpath entries, `--launchTarget forgeclient`), Quilt 1.20.1 (KnotClient, 79 entries), NeoForge 1.20.4 (20.4.253 installer ran headless, BootstrapLauncher, 104 entries), Fabric 1.20.1 (KnotClient, 11 FPS/bundled mods downloaded), Vanilla 1.20.1 (65 entries). NeoForge on 1.20.1 stops with the clear `1.20.2 and newer` message. Modrinth search/install worked for Forge 1.20.1 (`cloth-config-11.1.165-forge.jar`). CurseForge was checked without a real key: missing key shows setup instructions, and a fake key gets the HTTP 403 message. The release launcher process started and was closed cleanly.
+- Not checked: the game window itself, live Stripe payments, a remote multi-user deployment, the new desktop pages on screen, skin upload and capes against a live Minecraft token, Modrinth install/update against a real account (covered by unit tests and hash-checked code paths only), a live CurseForge search/install with a real API key, and actually launching Minecraft through Forge/Quilt/NeoForge (planning and file setup only).
