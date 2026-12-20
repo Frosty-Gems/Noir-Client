@@ -61,6 +61,23 @@ pub fn game_dir(cli_override: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Game directory for one Minecraft version: `<noir root>/instances/<version>`.
+/// Each version gets its own mods, worlds, and config so versions never mix.
+pub fn instance_dir(version: &str) -> PathBuf {
+    let safe: String = version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() { "default".to_owned() } else { safe };
+    noir_root().join("instances").join(safe)
+}
+
 pub fn account_path() -> PathBuf {
     noir_root().join("account.json")
 }

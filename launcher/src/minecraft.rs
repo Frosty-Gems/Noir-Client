@@ -77,13 +77,24 @@ impl<'a> Checksums<'a> {
 
 #[derive(Debug, Deserialize)]
 struct VersionManifest {
-    versions: Vec<ManifestEntry>,
+    versions: Vec<VersionEntry>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ManifestEntry {
-    id: String,
-    url: String,
+/// One entry of the Mojang version manifest. `version_type` is `release`,
+/// `snapshot`, `old_beta`, or `old_alpha`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct VersionEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub version_type: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// Fetch every Minecraft version Mojang lists (releases, snapshots, betas, alphas).
+pub fn list_versions(client: &Client) -> Result<Vec<VersionEntry>> {
+    let manifest: VersionManifest = fetch_json(client, VERSION_MANIFEST_URL)?;
+    Ok(manifest.versions)
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +105,8 @@ struct VersionJson {
     #[serde(rename = "type")]
     version_type: String,
     main_class: String,
+    #[serde(default)]
+    java_version: Option<JavaVersion>,
     assets: String,
     #[serde(default)]
     asset_index: AssetIndexRef,
@@ -104,6 +117,12 @@ struct VersionJson {
     arguments: Option<Arguments>,
     #[serde(default)]
     minecraft_arguments: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct JavaVersion {
+    #[serde(default)]
+    major_version: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -343,7 +362,8 @@ pub fn prepare(
     client: &Client,
     game_dir: &Path,
     mc_version: &str,
-    loader_version: &str,
+    // Fabric Loader version. `None` starts vanilla (no Fabric, no mods).
+    loader_version: Option<&str>,
     install_mods: bool,
     auth: &Auth,
     memory: &str,
@@ -394,28 +414,42 @@ pub fn prepare(
     let mut fabric_groups_artifacts: HashSet<String> = HashSet::new();
 
     // Fabric libraries go first so its newer ASM and Mixin win over older copies.
-    let fabric_url = format!(
-        "{FABRIC_PROFILE_URL}/{mc_version}/{loader_version}/profile/json"
-    );
-    let profile: FabricProfile = fetch_json(client, &fabric_url).with_context(|| {
-        format!("Fabric Loader {loader_version} for Minecraft {mc_version} is not available")
-    })?;
-    for library in &profile.libraries {
-        let relative = maven_path(&library.name)?;
-        let base = library
-            .url
-            .clone()
-            .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| FABRIC_MAVEN_URL.to_owned());
-        let url = maven_download_url(&base, &relative);
-        let dest = libraries_dir.join(&relative);
-        ensure_download(client, &url, &dest, Checksums::NONE)
-            .with_context(|| format!("Could not download Fabric library {}", library.name))?;
-        if seen.insert(relative) {
-            classpath.push(dest);
-        }
-        if let Some(group_artifact) = maven_group_artifact(&library.name) {
-            fabric_groups_artifacts.insert(group_artifact);
+    // Versions without a Fabric build start as vanilla instead.
+    let mut profile: Option<FabricProfile> = None;
+    if let Some(loader_version) = loader_version {
+        let fabric_url = format!(
+            "{FABRIC_PROFILE_URL}/{mc_version}/{loader_version}/profile/json"
+        );
+        match fetch_json::<FabricProfile>(client, &fabric_url) {
+            Ok(found) => {
+                for library in &found.libraries {
+                    let relative = maven_path(&library.name)?;
+                    let base = library
+                        .url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty())
+                        .unwrap_or_else(|| FABRIC_MAVEN_URL.to_owned());
+                    let url = maven_download_url(&base, &relative);
+                    let dest = libraries_dir.join(&relative);
+                    ensure_download(client, &url, &dest, Checksums::NONE)
+                        .with_context(|| format!("Could not download Fabric library {}", library.name))?;
+                    if seen.insert(relative) {
+                        classpath.push(dest);
+                    }
+                    if let Some(group_artifact) = maven_group_artifact(&library.name) {
+                        fabric_groups_artifacts.insert(group_artifact);
+                    }
+                }
+                profile = Some(found);
+            }
+            Err(_) => {
+                note(
+                    progress,
+                    format!(
+                        "Fabric Loader is not available for Minecraft {mc_version}. Starting it without Fabric."
+                    ),
+                );
+            }
         }
     }
 
@@ -508,7 +542,9 @@ pub fn prepare(
     }
 
     let mut mods_installed = 0usize;
-    if install_mods {
+    if install_mods && profile.is_none() {
+        note(progress, "Skipping mods: Fabric is not available for this version.");
+    } else if install_mods {
         note(progress, "Installing FPS mods from Modrinth...");
         let installed = crate::mods::install_fps_mods(client, game_dir, mc_version)?;
         let bundled = crate::mods::install_bundled_mod(game_dir)?;
@@ -544,10 +580,13 @@ pub fn prepare(
         .to_string_lossy()
         .into_owned();
 
-    let version_name = if profile.id.trim().is_empty() {
-        format!("noir-{mc_version}-fabric-{loader_version}")
-    } else {
-        profile.id.clone()
+    let version_name = match profile.as_ref() {
+        Some(profile) if !profile.id.trim().is_empty() => profile.id.clone(),
+        Some(_) => format!(
+            "noir-{mc_version}-fabric-{}",
+            loader_version.unwrap_or_default()
+        ),
+        None => format!("noir-{mc_version}-vanilla"),
     };
 
     let mut vars: HashMap<String, String> = HashMap::new();
@@ -581,6 +620,16 @@ pub fn prepare(
         jvm_args.push("-cp".to_owned());
         jvm_args.push(vars["classpath"].clone());
     }
+    // Old versions have no `arguments` block, so the natives path must be added by hand.
+    if !jvm_args
+        .iter()
+        .any(|arg| arg.starts_with("-Djava.library.path="))
+    {
+        jvm_args.push(format!(
+            "-Djava.library.path={}",
+            vars["natives_directory"]
+        ));
+    }
 
     let mut game_args: Vec<String> = match version.arguments.as_ref().and_then(|args| args.game.as_ref()) {
         Some(items) => expand_arguments(items, &features, &vars)?,
@@ -594,21 +643,58 @@ pub fn prepare(
     };
 
     if let Some(address) = server.map(str::trim).filter(|address| !address.is_empty()) {
-        game_args.push("--quickPlayMultiplayer".to_owned());
-        game_args.push(address.to_owned());
+        if supports_quick_play(mc_version) {
+            game_args.push("--quickPlayMultiplayer".to_owned());
+            game_args.push(address.to_owned());
+        } else {
+            let (host, port) = match address.rsplit_once(':') {
+                Some((host, port)) => (host, port),
+                None => (address, "25565"),
+            };
+            game_args.push("--server".to_owned());
+            game_args.push(host.to_owned());
+            game_args.push("--port".to_owned());
+            game_args.push(port.to_owned());
+        }
     }
+
+    let main_class = profile
+        .as_ref()
+        .map(|profile| profile.main_class.clone())
+        .unwrap_or_else(|| version.main_class.clone());
 
     let mut args = Vec::new();
     args.push(format!("-Xmx{memory}"));
     args.extend(jvm_args);
-    args.push(profile.main_class.clone());
+    args.push(main_class.clone());
     args.extend(game_args);
 
+    // Pick the Java version this game version needs. Download a private runtime when missing.
+    let required_java = version
+        .java_version
+        .as_ref()
+        .and_then(|java| java.major_version)
+        .map(normalize_java_major)
+        .unwrap_or_else(|| required_java_for(mc_version));
+    let java = match find_java_for(required_java) {
+        Some(java) => Some(java),
+        None => match install_java(client, required_java, progress) {
+            Ok(java) => Some(java),
+            Err(error) => {
+                note(
+                    progress,
+                    format!("Could not install Java {required_java} automatically: {error:#}"),
+                );
+                None
+            }
+        },
+    };
+
     Ok(LaunchPlan {
-        java: find_java(),
+        java,
         args,
         game_dir: game_dir_abs,
-        main_class: profile.main_class,
+        main_class,
         classpath_entries: classpath.len(),
         mods_installed,
     })
@@ -616,11 +702,10 @@ pub fn prepare(
 
 /// Start Java and wait for the game to exit. Returns the exit code.
 pub fn run(plan: &LaunchPlan) -> Result<i32> {
-    let java = plan
-        .java
-        .clone()
-        .context("Java was not found. Install Java 21 or newer and set JAVA_HOME.")?;
-    let status = std::process::Command::new(&java)
+    let java = plan.java.clone().context(
+        "Java 21 was not found and could not be downloaded. Check your internet connection, or install Java 21 and set JAVA_HOME.",
+    )?;
+    let status = java_command(&java)
         .args(&plan.args)
         .current_dir(&plan.game_dir)
         .status()
@@ -628,25 +713,393 @@ pub fn run(plan: &LaunchPlan) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// Find a Java executable from JAVA_HOME or PATH.
-pub fn find_java() -> Option<PathBuf> {
-    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
-        let candidate = PathBuf::from(java_home).join("bin").join(java_binary_name());
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
+/// Minecraft 1.20.5+ needs Java 21. Older versions need Java 8 or 17.
+pub const MIN_JAVA_VERSION: u32 = 21;
+const JAVA_DOWNLOAD_URL: &str =
+    "https://api.adoptium.net/v3/binary/latest/{major}/ga/{os}/{arch}/jre/hotspot/normal/eclipse";
 
-    let probe = std::process::Command::new(java_binary_name())
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    probe.ok().filter(|status| status.success()).map(|_| PathBuf::from(java_binary_name()))
+/// Java majors this launcher runs and downloads: 8, 17, 21.
+fn normalize_java_major(major: u32) -> u32 {
+    if major <= 8 {
+        8
+    } else if major <= 20 {
+        17
+    } else {
+        21
+    }
+}
+
+/// `"1.21.4"` -> `(1, 21, 4)`. Prereleases count as the release they lead to.
+fn mc_release_numbers(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.trim().split('.');
+    if parts.next()? != "1" {
+        return None;
+    }
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    Some((1, minor, patch))
+}
+
+/// Java major for a Minecraft version when the manifest gives none.
+pub fn required_java_for(mc_version: &str) -> u32 {
+    match mc_release_numbers(mc_version) {
+        Some((_, minor, patch)) => {
+            if (minor, patch) >= (20, 5) {
+                21
+            } else if minor >= 17 {
+                17
+            } else {
+                8
+            }
+        }
+        None if mc_version.chars().next().is_some_and(|c| c.is_ascii_digit()) => 21,
+        None => 8,
+    }
+}
+
+/// `--quickPlayMultiplayer` exists from 1.20 on. Older versions take `--server`/`--port`.
+pub fn supports_quick_play(mc_version: &str) -> bool {
+    match mc_release_numbers(mc_version) {
+        Some((_, minor, patch)) => (minor, patch) >= (20, 0),
+        None => mc_version.chars().next().is_some_and(|c| c.is_ascii_digit()),
+    }
+}
+
+/// True when a Java major can run a game version that needs `required`.
+fn java_matches(major: u32, required: u32) -> bool {
+    match required {
+        8 => major == 8,
+        17 => (17..21).contains(&major),
+        other => major >= other,
+    }
+}
+
+fn java_command(program: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Do not open a black console window behind the launcher.
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = &mut command;
+    command
+}
+
+/// Major version from `java -version`, for example 21. `None` if it does not run.
+pub fn java_major_version(java: &Path) -> Option<u32> {
+    let output = java_command(java).arg("-version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_java_version(&text)
+}
+
+fn parse_java_version(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let marker = "version \"";
+    let start = lower.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    let version = &rest[..end];
+    let mut parts = version.split(|c: char| c == '.' || c == '_' || c == '-');
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        // Old style: 1.8.0_392 means Java 8.
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
+    }
 }
 
 fn java_binary_name() -> &'static str {
     if cfg!(windows) { "java.exe" } else { "java" }
+}
+
+fn managed_java_dir(major: u32) -> PathBuf {
+    crate::config::noir_root()
+        .join("runtime")
+        .join(format!("java-{major}"))
+}
+
+/// Find a `bin/java` executable inside `root`, at any small depth.
+fn find_java_in(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("bin").join(java_binary_name());
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(root).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find_map(|dir| find_java_in(&dir))
+}
+
+fn push_java_home(candidates: &mut Vec<PathBuf>, home: &Path) {
+    let java = home.join("bin").join(java_binary_name());
+    if java.is_file() {
+        candidates.push(java);
+    }
+}
+
+/// Add `bin/java` of every child folder of `parent`, and of `parent` itself.
+fn push_java_homes(candidates: &mut Vec<PathBuf>, parent: &Path) {
+    push_java_home(candidates, parent);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        push_java_home(candidates, &dir);
+        // macOS JDK bundles keep `bin` under Contents/Home.
+        push_java_home(candidates, &dir.join("Contents").join("Home"));
+        // Homebrew openjdk keeps it under libexec/openjdk.jdk/Contents/Home.
+        push_java_home(
+            candidates,
+            &dir.join("libexec").join("openjdk.jdk").join("Contents").join("Home"),
+        );
+    }
+}
+
+fn java_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+
+    if let Some(value) = std::env::var_os("NOIR_JAVA") {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            out.push(path);
+        } else {
+            push_java_home(&mut out, &path);
+        }
+    }
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        push_java_home(&mut out, &PathBuf::from(home));
+    }
+
+    // Private runtimes that `install_java` adds (newest first).
+    for major in [21, 17, 8] {
+        if let Some(java) = find_java_in(&managed_java_dir(major)) {
+            out.push(java);
+        }
+    }
+
+    // `java` on PATH.
+    out.push(PathBuf::from(java_binary_name()));
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                let base = PathBuf::from(base);
+                roots.push(base.join("Java"));
+                roots.push(base.join("Eclipse Adoptium"));
+                roots.push(base.join("AdoptOpenJDK"));
+                roots.push(base.join("Microsoft"));
+                roots.push(base.join("Zulu"));
+                roots.push(base.join("Amazon Corretto"));
+                roots.push(base.join("BellSoft"));
+                roots.push(base.join("Semeru"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let programs = PathBuf::from(local).join("Programs");
+            roots.push(programs.join("Eclipse Adoptium"));
+            roots.push(programs.join("Microsoft"));
+            roots.push(programs.join("AdoptOpenJDK"));
+        }
+        for root in roots {
+            push_java_homes(&mut out, &root);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for parent in [
+            "/Library/Java/JavaVirtualMachines",
+            "/opt/homebrew/opt",
+            "/usr/local/opt",
+        ] {
+            push_java_homes(&mut out, Path::new(parent));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            push_java_homes(
+                &mut out,
+                &PathBuf::from(home).join("Library").join("Java").join("JavaVirtualMachines"),
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for parent in ["/usr/lib/jvm", "/usr/java", "/usr/local/lib/jvm", "/opt/java", "/opt/jdk"] {
+            push_java_homes(&mut out, Path::new(parent));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            roots_java_homes(&mut out, &home);
+        }
+    }
+
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn roots_java_homes(out: &mut Vec<PathBuf>, home: &Path) {
+    for sub in [".local/jdk", ".jdks", ".sdkman/candidates/java"] {
+        push_java_homes(out, &home.join(sub));
+    }
+}
+
+/// Find an installed Java that can run a game version needing `required` (8, 17, or 21).
+pub fn find_java_for(required: u32) -> Option<PathBuf> {
+    let mut seen = HashSet::new();
+    for candidate in java_candidates() {
+        if !seen.insert(candidate.clone()) {
+            continue;
+        }
+        if java_major_version(&candidate).is_some_and(|major| java_matches(major, required)) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Find an installed Java 21+ executable, or `None`.
+pub fn find_java() -> Option<PathBuf> {
+    find_java_for(21)
+}
+
+/// Return a Java 21+ executable. When none is installed, download a private
+/// Adoptium Temurin JRE 21 into `<noir root>/runtime/java-21`.
+pub fn ensure_java(client: &Client, progress: Option<Progress<'_>>) -> Result<PathBuf> {
+    match find_java() {
+        Some(java) => Ok(java),
+        None => install_java(client, 21, progress),
+    }
+}
+
+/// Download and unpack a private Java runtime for `major` (8, 17, or 21).
+/// Does not check for an installed Java.
+fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> Result<PathBuf> {
+    let (os, extension) = if cfg!(target_os = "windows") {
+        ("windows", "zip")
+    } else if cfg!(target_os = "macos") {
+        ("mac", "tar.gz")
+    } else {
+        ("linux", "tar.gz")
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "aarch64",
+        other => bail!(
+            "No Java {major} download is available for this CPU type ({other}). Install Java {major} and set JAVA_HOME."
+        ),
+    };
+    let url = JAVA_DOWNLOAD_URL
+        .replace("{major}", &major.to_string())
+        .replace("{os}", os)
+        .replace("{arch}", arch);
+
+    let runtime_root = crate::config::noir_root().join("runtime");
+    fs::create_dir_all(&runtime_root)
+        .with_context(|| format!("Could not create {}", runtime_root.display()))?;
+    let archive_path =
+        runtime_root.join(format!("temurin-jre-{major}-{os}-{arch}.{extension}"));
+
+    note(
+        progress,
+        format!(
+            "Java {major} was not found. Downloading a private Java {major} runtime (Adoptium Temurin JRE, about 50 MB)..."
+        ),
+    );
+    ensure_download(client, &url, &archive_path, Checksums::NONE)
+        .with_context(|| format!("Could not download the Java {major} runtime"))?;
+
+    let install_dir = managed_java_dir(major);
+    let staging = runtime_root.join(format!("java-{major}.tmp"));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+
+    note(progress, format!("Unpacking Java {major}..."));
+    let extracted = if extension == "zip" {
+        extract_zip(&archive_path, &staging)
+    } else {
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&staging)
+            .status()
+            .with_context(|| format!("Could not run `tar` to unpack Java {major}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            bail!("`tar` failed with status {status}")
+        }
+    };
+    if let Err(error) = extracted {
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&archive_path);
+        return Err(error.context(format!("Could not unpack the Java {major} runtime")));
+    }
+
+    let staged_java = find_java_in(&staging)
+        .with_context(|| format!("The Java {major} download did not contain a java executable"))?;
+    let version = java_major_version(&staged_java)
+        .with_context(|| format!("The downloaded Java {major} runtime does not run on this computer"))?;
+    if !java_matches(version, major) {
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&archive_path);
+        bail!("The downloaded Java runtime is version {version}, but Java {major} is needed");
+    }
+
+    let _ = fs::remove_dir_all(&install_dir);
+    fs::rename(&staging, &install_dir)
+        .with_context(|| format!("Could not move Java {major} into {}", install_dir.display()))?;
+    let _ = fs::remove_file(&archive_path);
+
+    let java = find_java_in(&install_dir)
+        .with_context(|| format!("Java {major} was installed but its executable was not found"))?;
+    note(progress, format!("Java {major} installed to {}", install_dir.display()));
+    Ok(java)
+}
+
+fn extract_zip(archive_path: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(archive_path)
+        .with_context(|| format!("Could not open {}", archive_path.display()))?;
+    let mut archive = ZipArchive::new(file).context("The Java download is not a valid zip file")?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let output = dest.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&output)?;
+            continue;
+        }
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(&output)?;
+        io::copy(&mut entry, &mut out)?;
+    }
+    Ok(())
 }
 
 fn download_assets(
@@ -1012,7 +1465,7 @@ pub fn print_plan(plan: &LaunchPlan) {
     println!("Mods installed: {}", plan.mods_installed);
     match &plan.java {
         Some(java) => println!("Java:           {}", java.display()),
-        None => println!("Java:           not found (install Java 21+ or set JAVA_HOME)"),
+        None => println!("Java:           not found"),
     }
 
     let mut shown: Vec<String> = Vec::new();
@@ -1078,6 +1531,20 @@ mod tests {
             }),
             features: None,
         }
+    }
+
+    #[test]
+    fn java_version_text_is_parsed() {
+        assert_eq!(
+            parse_java_version("openjdk version \"21.0.5\" 2024-10-15 LTS"),
+            Some(21)
+        );
+        assert_eq!(
+            parse_java_version("java version \"17.0.9\" 2023-10-17 LTS"),
+            Some(17)
+        );
+        assert_eq!(parse_java_version("java version \"1.8.0_392\""), Some(8));
+        assert_eq!(parse_java_version("no version here"), None);
     }
 
     #[test]
@@ -1161,5 +1628,47 @@ mod tests {
             assert!(!expanded.contains(&"--win".to_owned()));
         }
         assert!(!expanded.contains(&"--demo".to_owned()));
+    }
+
+    #[test]
+    fn java_and_join_args_follow_the_game_version() {
+        assert_eq!(required_java_for("1.21.4"), 21);
+        assert_eq!(required_java_for("1.20.5"), 21);
+        assert_eq!(required_java_for("1.20.4"), 17);
+        assert_eq!(required_java_for("1.18.2"), 17);
+        assert_eq!(required_java_for("1.17.1"), 17);
+        assert_eq!(required_java_for("1.16.5"), 8);
+        assert_eq!(required_java_for("1.8.9"), 8);
+        assert_eq!(required_java_for("b1.7.3"), 8);
+        assert_eq!(required_java_for("24w14a"), 21);
+        assert_eq!(required_java_for("1.21.5-pre1"), 21);
+        assert!(java_matches(21, 21));
+        assert!(java_matches(25, 21));
+        assert!(!java_matches(17, 21));
+        assert!(java_matches(17, 17));
+        assert!(java_matches(20, 17));
+        assert!(!java_matches(21, 17));
+        assert!(java_matches(8, 8));
+        assert!(!java_matches(17, 8));
+        assert!(supports_quick_play("1.21.4"));
+        assert!(supports_quick_play("1.20"));
+        assert!(!supports_quick_play("1.19.4"));
+        assert!(!supports_quick_play("1.8.9"));
+        assert!(supports_quick_play("24w14a"));
+        assert!(!supports_quick_play("b1.7.3"));
+    }
+
+    #[test]
+    fn version_manifest_entries_are_parsed() {
+        let manifest: VersionManifest = serde_json::from_str(
+            r#"{"latest":{"release":"1.21.4"},"versions":[{"id":"1.21.4","type":"release","url":"https://example/1.21.4.json","time":"x"},{"id":"24w14a","type":"snapshot","url":"https://example/snap.json"},{"id":"b1.7.3","type":"old_beta","url":"https://example/beta.json"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.versions.len(), 3);
+        assert_eq!(manifest.versions[0].id, "1.21.4");
+        assert_eq!(manifest.versions[0].version_type, "release");
+        assert_eq!(manifest.versions[1].version_type, "snapshot");
+        assert_eq!(manifest.versions[2].version_type, "old_beta");
+        assert_eq!(manifest.versions[0].url, "https://example/1.21.4.json");
     }
 }

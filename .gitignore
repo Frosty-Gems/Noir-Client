@@ -23,3 +23,6 @@ mod/.idea/
 .DS_Store
 .idea/
 .vscode/
+
+# Reference files for Feather (proprietary, not part of this project)
+feather-files/

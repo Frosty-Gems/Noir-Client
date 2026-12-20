@@ -8,7 +8,7 @@ use std::time::Duration;
 #[command(
     name = "noir",
     version,
-    about = "Noir Client launcher: Minecraft 1.21.4, Fabric, FPS mods, cosmetics, and hosted servers"
+    about = "Noir Client launcher: any Minecraft version, Fabric, FPS mods, cosmetics, and hosted servers"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -46,13 +46,16 @@ struct PlayArgs {
     /// Download and print the launch command without starting Java
     #[arg(long)]
     prepare_only: bool,
-    /// Minecraft version
+    /// Minecraft version (any version in Mojang's manifest)
     #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
     version: String,
     /// Fabric Loader version
     #[arg(long, default_value = config::DEFAULT_FABRIC_LOADER)]
     fabric_loader: String,
-    /// Game directory (default: <noir root>/client)
+    /// Start vanilla without Fabric or mods
+    #[arg(long)]
+    vanilla: bool,
+    /// Game directory (default: <noir root>/instances/<version>)
     #[arg(long)]
     game_dir: Option<PathBuf>,
     /// Noir API URL used to sync the equipped cosmetic
@@ -71,6 +74,8 @@ struct CosmeticsArgs {
     #[arg(long)]
     api: Option<String>,
     #[arg(long)]
+    version: String,
+    #[arg(long)]
     game_dir: Option<PathBuf>,
 }
 
@@ -82,6 +87,8 @@ struct ServersArgs {
 
 #[derive(Debug, Args)]
 struct StatusArgs {
+    #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
+    version: String,
     #[arg(long)]
     game_dir: Option<PathBuf>,
 }
@@ -106,7 +113,10 @@ fn run() -> Result<()> {
 
 fn cmd_play(args: PlayArgs) -> Result<()> {
     let memory = config::parse_memory(&args.memory)?;
-    let game_dir = config::game_dir(args.game_dir.as_deref());
+    let game_dir = match args.game_dir.as_deref() {
+        Some(path) => path.to_path_buf(),
+        None => config::instance_dir(&args.version),
+    };
     std::fs::create_dir_all(&game_dir)
         .with_context(|| format!("Could not create game directory {}", game_dir.display()))?;
 
@@ -140,7 +150,11 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
         &download_client,
         &game_dir,
         &args.version,
-        &args.fabric_loader,
+        if args.vanilla {
+            None
+        } else {
+            Some(args.fabric_loader.as_str())
+        },
         !args.skip_mods,
         &auth,
         &memory,
@@ -172,7 +186,10 @@ fn cmd_login(args: LoginArgs) -> Result<()> {
 fn cmd_cosmetics(args: CosmeticsArgs) -> Result<()> {
     let account = config::load_account()?.context("No account saved. Run `noir login` first.")?;
     let api_url = actions::resolve_api(args.api.as_deref(), Some(&account));
-    let game_dir = config::game_dir(args.game_dir.as_deref());
+    let game_dir = match args.game_dir.as_deref() {
+        Some(path) => path.to_path_buf(),
+        None => config::instance_dir(&args.version),
+    };
     let client = config::build_http_client(Duration::from_secs(30))?;
     let data = api::sync_cosmetics(&client, &api_url, &account)?;
     let path = config::write_cosmetics_file(&game_dir, &data)?;
@@ -197,12 +214,23 @@ fn cmd_servers(args: ServersArgs) -> Result<()> {
 }
 
 fn cmd_status(args: StatusArgs) -> Result<()> {
-    let game_dir = config::game_dir(args.game_dir.as_deref());
+    let game_dir = match args.game_dir.as_deref() {
+        Some(path) => path.to_path_buf(),
+        None => config::instance_dir(&args.version),
+    };
     println!("Game directory: {}", game_dir.display());
 
-    match minecraft::find_java() {
-        Some(java) => println!("Java: {}", java.display()),
-        None => println!("Java: not found (install Java 21+ or set JAVA_HOME)"),
+    let required = minecraft::required_java_for(&args.version);
+    match minecraft::find_java_for(required) {
+        Some(java) => {
+            let name = minecraft::java_major_version(&java)
+                .map(|major| format!("Java {major}"))
+                .unwrap_or_else(|| "Java".to_owned());
+            println!("{name}: {} (Minecraft {} needs Java {required})", java.display(), args.version);
+        }
+        None => println!(
+            "Java {required}: not found. It is downloaded automatically on Play, or install Java {required} and set JAVA_HOME."
+        ),
     }
 
     let mods_dir = game_dir.join("mods");
