@@ -8,5 +8,6 @@ pub mod gui;
 pub mod loader;
 pub mod minecraft;
 pub mod mods;
+pub mod optimize;
 pub mod server;
 pub mod skins;

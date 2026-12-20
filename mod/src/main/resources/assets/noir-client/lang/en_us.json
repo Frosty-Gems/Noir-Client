@@ -1,4 +1,6 @@
 {
+  "key.noir.open_menu": "Open Noir menu",
   "key.noir.cycle_preset": "Cycle FPS preset",
+  "key.noir.zoom": "Hold to zoom",
   "category.noir": "Noir Client"
 }

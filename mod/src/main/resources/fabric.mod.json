@@ -3,7 +3,7 @@
   "id": "noir-client",
   "version": "${version}",
   "name": "Noir Client",
-  "description": "Client-side FPS presets, a small FPS HUD, and particle cosmetics for Noir Client.",
+  "description": "Client-side Right Shift menu, FPS presets, HUD, zoom, fullbright, and particle cosmetics for Noir Client.",
   "authors": [
     "Noir Client"
   ],

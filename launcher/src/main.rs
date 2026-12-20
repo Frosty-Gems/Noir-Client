@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use noir_launcher::{actions, api, config, curseforge, loader::Loader, minecraft, mods, server, skins};
+use noir_launcher::{actions, api, config, curseforge, loader::Loader, minecraft, mods, optimize, server, skins};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -64,6 +64,12 @@ struct PlayArgs {
     /// Game directory (default: <noir root>/instances/<version>)
     #[arg(long)]
     game_dir: Option<PathBuf>,
+    /// FPS preset for a new options.txt: balanced, max, or off
+    #[arg(long, default_value = "balanced")]
+    fps_preset: String,
+    /// Do not add the optimized G1GC Java flags
+    #[arg(long)]
+    no_jvm_optimize: bool,
     /// Noir API URL used to sync the equipped cosmetic
     #[arg(long)]
     api: Option<String>,
@@ -293,6 +299,16 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
             )
         })?
     };
+    let fps_preset = optimize::FpsPreset::parse(&args.fps_preset).with_context(|| {
+        format!(
+            "Unknown FPS preset `{}`. Use balanced, max, or off.",
+            args.fps_preset
+        )
+    })?;
+    let tuning = optimize::LaunchOptimization {
+        jvm: !args.no_jvm_optimize,
+        fps_preset,
+    };
     let download_client = config::build_http_client(Duration::from_secs(180))?;
     let plan = minecraft::prepare(
         &download_client,
@@ -305,6 +321,7 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
         args.server.as_deref(),
         &[],
         None,
+        tuning,
         None,
     )?;
 

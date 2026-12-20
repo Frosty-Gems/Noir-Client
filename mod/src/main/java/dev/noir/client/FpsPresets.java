@@ -9,14 +9,16 @@ import net.minecraft.particle.ParticlesMode;
  * Applies real vanilla option values for each FPS preset.
  * Nothing here is a placebo: every field is a normal game option that the
  * user can still change afterwards in the vanilla video settings screen.
+ * FOV, brightness, sensitivity, and key bindings are never touched.
  */
 public final class FpsPresets {
 	public enum Preset {
-		BALANCED("Balanced", 12, 8, 0.75D, ParticlesMode.DECREASED, CloudRenderMode.FANCY, GraphicsMode.FANCY, 120, true, 4, 2),
-		COMPETITIVE("Competitive", 10, 6, 0.50D, ParticlesMode.DECREASED, CloudRenderMode.FAST, GraphicsMode.FANCY, 180, false, 2, 0),
-		MAX_FPS("Max FPS", 8, 5, 0.50D, ParticlesMode.MINIMAL, CloudRenderMode.OFF, GraphicsMode.FAST, 260, false, 0, 0);
+		BALANCED("Balanced", "balanced", 10, 6, 0.75D, ParticlesMode.DECREASED, CloudRenderMode.FAST, GraphicsMode.FANCY, 180, false, 2, 0),
+		COMPETITIVE("Competitive", "competitive", 10, 6, 0.50D, ParticlesMode.DECREASED, CloudRenderMode.FAST, GraphicsMode.FANCY, 220, false, 2, 0),
+		MAX_FPS("Max FPS", "max", 8, 5, 0.50D, ParticlesMode.MINIMAL, CloudRenderMode.OFF, GraphicsMode.FAST, 260, false, 0, 0);
 
 		private final String label;
+		private final String key;
 		private final int viewDistance;
 		private final int simulationDistance;
 		private final double entityDistanceScaling;
@@ -28,10 +30,11 @@ public final class FpsPresets {
 		private final int mipmapLevels;
 		private final int biomeBlendRadius;
 
-		Preset(String label, int viewDistance, int simulationDistance, double entityDistanceScaling,
+		Preset(String label, String key, int viewDistance, int simulationDistance, double entityDistanceScaling,
 				ParticlesMode particles, CloudRenderMode clouds, GraphicsMode graphics, int maxFps,
 				boolean vsync, int mipmapLevels, int biomeBlendRadius) {
 			this.label = label;
+			this.key = key;
 			this.viewDistance = viewDistance;
 			this.simulationDistance = simulationDistance;
 			this.entityDistanceScaling = entityDistanceScaling;
@@ -48,9 +51,31 @@ public final class FpsPresets {
 			return label;
 		}
 
+		public String key() {
+			return key;
+		}
+
 		public Preset next() {
 			Preset[] values = values();
 			return values[(ordinal() + 1) % values.length];
+		}
+
+		public static Preset fromKey(String value) {
+			if (value != null) {
+				String normalized = value.trim().toLowerCase();
+
+				for (Preset preset : values()) {
+					if (preset.key.equals(normalized)) {
+						return preset;
+					}
+				}
+
+				if (normalized.equals("max_fps")) {
+					return MAX_FPS;
+				}
+			}
+
+			return BALANCED;
 		}
 	}
 

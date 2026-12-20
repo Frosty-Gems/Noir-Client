@@ -101,10 +101,20 @@ struct Prefs {
     /// Add extra launcher log lines and pass `-Dnoir.debug=true` to Java.
     #[serde(default)]
     debug_mode: bool,
+    /// FPS preset for new instances: balanced, max, or off.
+    #[serde(default = "default_fps_preset")]
+    fps_preset: String,
+    /// Add the optimized G1GC Java flags to every launch.
+    #[serde(default = "default_true")]
+    optimize_jvm: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_fps_preset() -> String {
+    "balanced".to_owned()
 }
 
 fn default_username() -> String {
@@ -139,6 +149,8 @@ impl Default for Prefs {
             mod_auto_update: true,
             show_log: true,
             debug_mode: false,
+            fps_preset: default_fps_preset(),
+            optimize_jvm: true,
         }
     }
 }
@@ -449,6 +461,7 @@ struct NoirApp {
     cf_files_rx: Option<Receiver<CfFilesResult>>,
     cf_key_input: String,
     cf_key_message: Option<(String, bool)>,
+    settings_message: Option<(String, bool)>,
 
     // Skins page.
     skin_library: SkinLibrary,
@@ -553,6 +566,7 @@ impl NoirApp {
             cf_files_rx: None,
             cf_key_input: String::new(),
             cf_key_message: None,
+            settings_message: None,
             skin_library: skins::load_library(),
             skin_player_input: String::new(),
             skin_name_input: String::new(),
@@ -1311,6 +1325,11 @@ impl NoirApp {
                 } else {
                     None
                 };
+                let tuning = crate::optimize::LaunchOptimization {
+                    jvm: prefs.optimize_jvm,
+                    fps_preset: crate::optimize::FpsPreset::parse(&prefs.fps_preset)
+                        .unwrap_or(crate::optimize::FpsPreset::Balanced),
+                };
                 let plan = minecraft::prepare(
                     &client,
                     &game_dir,
@@ -1322,6 +1341,7 @@ impl NoirApp {
                     server,
                     &extra_args,
                     window,
+                    tuning,
                     Some(&log),
                 )
                 .map_err(err_text)?;
@@ -1418,6 +1438,11 @@ impl NoirApp {
                     None,
                     &[],
                     None,
+                    crate::optimize::LaunchOptimization {
+                        jvm: prefs.optimize_jvm,
+                        fps_preset: crate::optimize::FpsPreset::parse(&prefs.fps_preset)
+                            .unwrap_or(crate::optimize::FpsPreset::Balanced),
+                    },
                     Some(&log),
                 )
                 .map_err(err_text)?;
@@ -4337,6 +4362,7 @@ impl NoirApp {
         let mut open_url: Option<String> = None;
         let mut do_sync_now = false;
         let mut do_repair = false;
+        let mut do_apply_fps = false;
         let mut do_save_cf_key = false;
         let mut do_clear_cf_key = false;
         let mut do_open_key_page = false;
@@ -4508,6 +4534,43 @@ impl NoirApp {
                 &mut self.prefs.debug_mode,
                 RichText::new("Debug mode (extra log lines and -Dnoir.debug=true)").size(13.0).color(TEXT),
             );
+            ui.add_space(10.0);
+            ui.label(RichText::new("PERFORMANCE").size(11.5).strong().color(MUTED));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("FPS preset for new versions").color(MUTED).size(13.0));
+                let current = crate::optimize::FpsPreset::parse(&self.prefs.fps_preset)
+                    .unwrap_or(crate::optimize::FpsPreset::Balanced);
+                egui::ComboBox::from_id_salt("settings_fps_preset")
+                    .selected_text(current.label())
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for option in crate::optimize::FpsPreset::ALL {
+                            if ui.selectable_label(current == option, option.label()).clicked() {
+                                self.prefs.fps_preset = option.key().to_owned();
+                            }
+                        }
+                    });
+                if secondary_button(ui, "Apply to this version") {
+                    do_apply_fps = true;
+                }
+            });
+            ui.checkbox(
+                &mut self.prefs.optimize_jvm,
+                RichText::new("Optimized Java flags (G1GC tuning, works on Java 8 to 25)").size(13.0).color(TEXT),
+            );
+            ui.label(
+                RichText::new("The preset is written to options.txt for new versions and for Apply. Key binds, FOV, and sensitivity stay. Java flags apply to every launch.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            if let Some((message, is_error)) = &self.settings_message {
+                ui.label(
+                    RichText::new(message)
+                        .size(12.5)
+                        .color(if *is_error { RED } else { GREEN }),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if secondary_button(ui, "Repair game files") {
@@ -4687,6 +4750,25 @@ impl NoirApp {
         if do_repair {
             self.repair_game(ctx);
             self.tab = Tab::Home;
+        }
+        if do_apply_fps {
+            let version = self.prefs.version.trim().to_owned();
+            let preset = crate::optimize::FpsPreset::parse(&self.prefs.fps_preset)
+                .unwrap_or(crate::optimize::FpsPreset::Balanced);
+            if version.is_empty() {
+                self.settings_message = Some(("Choose a Minecraft version first.".to_owned(), true));
+            } else {
+                let game_dir = config::instance_dir(&version);
+                match crate::optimize::apply_options_preset(&game_dir, &version, preset) {
+                    Ok(path) => {
+                        self.settings_message = Some((
+                            format!("Wrote {} preset to {}", preset.label(), path.display()),
+                            false,
+                        ));
+                    }
+                    Err(error) => self.settings_message = Some((err_text(error), true)),
+                }
+            }
         }
     }
 }
@@ -5829,6 +5911,8 @@ mod tests {
             mod_auto_update: false,
             show_log: false,
             debug_mode: true,
+            fps_preset: "max".into(),
+            optimize_jvm: false,
         };
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
@@ -5845,6 +5929,8 @@ mod tests {
         assert!(empty.show_log);
         assert!(!empty.debug_mode);
         assert!(empty.jvm_args.is_empty());
+        assert_eq!(empty.fps_preset, "balanced");
+        assert!(empty.optimize_jvm);
     }
 
     #[test]
@@ -5970,6 +6056,7 @@ mod tests {
             cf_files_rx: None,
             cf_key_input: String::new(),
             cf_key_message: None,
+            settings_message: None,
             skin_library: SkinLibrary::default(),
             skin_player_input: String::new(),
             skin_name_input: String::new(),

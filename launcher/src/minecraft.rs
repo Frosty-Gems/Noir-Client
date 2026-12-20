@@ -375,6 +375,7 @@ pub fn prepare(
     server: Option<&str>,
     extra_jvm_args: &[String],
     window: Option<(u32, u32)>,
+    optimize: crate::optimize::LaunchOptimization,
     progress: Option<Progress<'_>>,
 ) -> Result<LaunchPlan> {
     fs::create_dir_all(game_dir)
@@ -526,15 +527,7 @@ pub fn prepare(
     let mut mods_installed = 0usize;
     if install_mods && overlay.is_none() {
         note(progress, "Skipping mods: no compatible loader was found for this version.");
-    } else if install_mods && !loader.installs_fps_mods() {
-        note(
-            progress,
-            format!(
-                "Keeping the mods folder as it is: the automatic FPS mod set is for Fabric and Quilt. Add {} mods from the Add Mods page.",
-                loader.short()
-            ),
-        );
-    } else if install_mods {
+    } else if install_mods && loader.installs_fps_mods() {
         note(progress, "Installing FPS mods from Modrinth...");
         let installed = crate::mods::install_fps_mods(client, game_dir, mc_version)?;
         let bundled = crate::mods::install_bundled_mod(game_dir)?;
@@ -558,8 +551,59 @@ pub fn prepare(
             ),
         );
         mods_installed = installed.len() + 1;
+    } else if install_mods {
+        note(
+            progress,
+            format!(
+                "Installing optional FPS mods for {} from Modrinth...",
+                loader.short()
+            ),
+        );
+        let installed = crate::mods::install_fps_mods_for(client, game_dir, mc_version, loader)?;
+        for item in &installed {
+            note(
+                progress,
+                format!(
+                    "  {} {} {}",
+                    if item.downloaded { "+" } else { "=" },
+                    item.name,
+                    item.version
+                ),
+            );
+        }
+        if installed.is_empty() {
+            note(
+                progress,
+                format!(
+                    "No automatic FPS mods are available for {} {}. Optimized Java flags and options.txt are still applied.",
+                    loader.short(),
+                    mc_version
+                ),
+            );
+        } else {
+            note(
+                progress,
+                format!(
+                    "{} optional FPS mod(s) ready. Add more mods from the Add Mods page.",
+                    installed.len()
+                ),
+            );
+        }
+        mods_installed = installed.len();
     } else {
         note(progress, "Skipping mods (--skip-mods).");
+    }
+
+    if let Some(path) = crate::optimize::ensure_options(game_dir, mc_version, optimize.fps_preset)?
+    {
+        note(
+            progress,
+            format!(
+                "Wrote optimized options.txt ({}) with the {} preset.",
+                path.display(),
+                optimize.fps_preset.label()
+            ),
+        );
     }
 
     let game_dir_abs = absolute(game_dir)?;
@@ -671,6 +715,9 @@ pub fn prepare(
 
     let mut args = Vec::new();
     args.push(format!("-Xmx{memory}"));
+    if optimize.jvm {
+        args.extend(crate::optimize::jvm_args());
+    }
     args.extend(jvm_args);
     for extra in extra_jvm_args {
         let extra = extra.trim();

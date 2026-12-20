@@ -410,6 +410,67 @@ pub fn install_fps_mods(
     Ok(installed)
 }
 
+/// Optional FPS mods that have Forge and NeoForge builds on Modrinth.
+pub const FORGE_FPS_MODS: &[&str] = &[
+    "ferrite-core",
+    "entityculling",
+    "immediatelyfast",
+    "modernfix",
+];
+
+/// First working renderer mod for Forge and NeoForge (Sodium, then Embeddium).
+pub const FORGE_RENDER_MODS: &[&str] = &["sodium", "embeddium"];
+
+/// Best-effort FPS mods for Forge and NeoForge. A mod that has no build for
+/// this Minecraft version or loader is skipped so the launch still works.
+pub fn install_fps_mods_for(
+    client: &Client,
+    game_dir: &Path,
+    mc_version: &str,
+    loader: crate::loader::Loader,
+) -> Result<Vec<ModInstall>> {
+    let Some(loader_name) = loader.modrinth() else {
+        return Ok(Vec::new());
+    };
+    let mods_dir = game_dir.join("mods");
+    fs::create_dir_all(&mods_dir).with_context(|| format!("Could not create {}", mods_dir.display()))?;
+    let mut installed = Vec::new();
+
+    for slug in FORGE_FPS_MODS {
+        if let Ok(Some(install)) = install_optional(client, &mods_dir, slug, mc_version, loader_name) {
+            installed.push(install);
+        }
+    }
+
+    for slug in FORGE_RENDER_MODS {
+        if let Ok(Some(install)) = install_optional(client, &mods_dir, slug, mc_version, loader_name) {
+            installed.push(install);
+            break;
+        }
+    }
+
+    Ok(installed)
+}
+
+/// Install one Modrinth mod when a matching build exists; `Ok(None)` when it does not.
+fn install_optional(
+    client: &Client,
+    mods_dir: &Path,
+    slug: &str,
+    mc_version: &str,
+    loader_name: &str,
+) -> Result<Option<ModInstall>> {
+    let versions = match list_project_versions(client, slug, mc_version, loader_name) {
+        Ok(versions) => versions,
+        Err(_) => return Ok(None),
+    };
+    let Some(version) = versions.first() else {
+        return Ok(None);
+    };
+    let title = project_title(client, slug).unwrap_or_else(|| slug.to_owned());
+    install_modrinth_file(client, mods_dir, slug, &title, version).map(Some)
+}
+
 // ---------------------------------------------------------------------------
 // Installed mods and metadata
 // ---------------------------------------------------------------------------
