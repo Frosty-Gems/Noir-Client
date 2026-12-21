@@ -3,7 +3,7 @@
   "id": "noir-client",
   "version": "${version}",
   "name": "Noir Client",
-  "description": "Client-side Right Shift menu with a searchable module list, HUD editor, FPS presets, toggle sprint and sneak, zoom, fullbright, and particle cosmetics for Noir Client.",
+  "description": "Client-side OneConfig-style Right Shift menu with a drawn Noir logo, Home, Mods, HUD, Keybinds, and Profiles pages, searchable modules, HUD editor, FPS presets, toggle sprint and sneak, zoom, fullbright, and particle cosmetics for Noir Client.",
   "authors": [
     "Noir Client"
   ],

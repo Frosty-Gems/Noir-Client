@@ -31,6 +31,8 @@ public final class NoirConfig {
 	public boolean toggleSprint = false;
 	public boolean toggleSneak = false;
 	public String preset = "balanced";
+	/** Last chosen profile: Default, Competitive, Cinematic, or Custom, */
+	public String profile = "Default";
 	/** HUD element positions on screen as fractions of the window width and height. */
 	public Map<String, float[]> hudPos = new HashMap<>();
 
@@ -49,6 +51,10 @@ public final class NoirConfig {
 				if (loaded != null) {
 					if (loaded.preset == null) {
 						loaded.preset = "balanced";
+					}
+
+					if (loaded.profile == null || loaded.profile.trim().isEmpty()) {
+						loaded.profile = "Default";
 					}
 
 					if (loaded.hudPos == null) {

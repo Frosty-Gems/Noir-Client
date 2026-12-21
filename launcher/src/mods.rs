@@ -10,10 +10,11 @@ use sha2::{Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Version of every embedded Noir mod jar (menu, HUD, FPS presets, cosmetics).
 /// The jars are our own code, built from `mod/` with `mod/builds.txt`.
-pub const BUNDLED_MOD_VERSION: &str = "0.3.0";
+pub const BUNDLED_MOD_VERSION: &str = "0.4.0";
 
 /// One embedded Noir mod jar and the Minecraft release versions it loads on.
 pub struct BundledMod {
@@ -26,109 +27,109 @@ pub struct BundledMod {
 /// installs the jar for the chosen Minecraft version and removes the other copies.
 pub const BUNDLED_MODS: &[BundledMod] = &[
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.14.4.jar",
+        filename: "noir-client-0.4.0+mc1.14.4.jar",
         mc_versions: &["1.14", "1.14.1", "1.14.2", "1.14.3", "1.14.4"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.14.4.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.14.4.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.15.2.jar",
+        filename: "noir-client-0.4.0+mc1.15.2.jar",
         mc_versions: &["1.15", "1.15.1", "1.15.2"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.15.2.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.15.2.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.16.5.jar",
+        filename: "noir-client-0.4.0+mc1.16.5.jar",
         mc_versions: &["1.16", "1.16.1", "1.16.2", "1.16.3", "1.16.4", "1.16.5"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.16.5.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.16.5.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.17.1.jar",
+        filename: "noir-client-0.4.0+mc1.17.1.jar",
         mc_versions: &["1.17", "1.17.1"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.17.1.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.17.1.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.18.2.jar",
+        filename: "noir-client-0.4.0+mc1.18.2.jar",
         mc_versions: &["1.18", "1.18.1", "1.18.2"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.18.2.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.18.2.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.19.2.jar",
+        filename: "noir-client-0.4.0+mc1.19.2.jar",
         mc_versions: &["1.19", "1.19.1", "1.19.2"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.19.2.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.19.2.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.19.4.jar",
+        filename: "noir-client-0.4.0+mc1.19.4.jar",
         mc_versions: &["1.19.3", "1.19.4"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.19.4.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.19.4.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.20.1.jar",
+        filename: "noir-client-0.4.0+mc1.20.1.jar",
         mc_versions: &["1.20", "1.20.1"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.20.1.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.20.1.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.20.4.jar",
+        filename: "noir-client-0.4.0+mc1.20.4.jar",
         mc_versions: &["1.20.2", "1.20.3", "1.20.4"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.20.4.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.20.4.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.20.6.jar",
+        filename: "noir-client-0.4.0+mc1.20.6.jar",
         mc_versions: &["1.20.5", "1.20.6"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.20.6.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.20.6.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.1.jar",
+        filename: "noir-client-0.4.0+mc1.21.1.jar",
         mc_versions: &["1.21", "1.21.1"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.1.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.1.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.3.jar",
+        filename: "noir-client-0.4.0+mc1.21.3.jar",
         mc_versions: &["1.21.2", "1.21.3"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.3.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.3.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.4.jar",
+        filename: "noir-client-0.4.0+mc1.21.4.jar",
         mc_versions: &["1.21.4"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.4.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.4.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.5.jar",
+        filename: "noir-client-0.4.0+mc1.21.5.jar",
         mc_versions: &["1.21.5"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.5.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.5.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.8.jar",
+        filename: "noir-client-0.4.0+mc1.21.8.jar",
         mc_versions: &["1.21.6", "1.21.7", "1.21.8"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.8.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.8.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.10.jar",
+        filename: "noir-client-0.4.0+mc1.21.10.jar",
         mc_versions: &["1.21.9", "1.21.10"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.10.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.10.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc1.21.11.jar",
+        filename: "noir-client-0.4.0+mc1.21.11.jar",
         mc_versions: &["1.21.11"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.11.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc1.21.11.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc26.1.2.jar",
+        filename: "noir-client-0.4.0+mc26.1.2.jar",
         mc_versions: &["26.1", "26.1.1", "26.1.2"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.1.2.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc26.1.2.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc26.2.jar",
+        filename: "noir-client-0.4.0+mc26.2.jar",
         mc_versions: &["26.2"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.2.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc26.2.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc26.3.jar",
+        filename: "noir-client-0.4.0+mc26.3.jar",
         mc_versions: &["26.3"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.3.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc26.3.jar"),
     },
     BundledMod {
-        filename: "noir-client-0.3.0+mc26.4.1.jar",
+        filename: "noir-client-0.4.0+mc26.4.1.jar",
         mc_versions: &["26.4", "26.4.1"],
-        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.4.1.jar"),
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.4.0+mc26.4.1.jar"),
     },
 ];
 
@@ -211,6 +212,21 @@ pub const FPS_MODS: &[&str] = &[
     "moreculling",
     "badoptimizations",
     "krypton",
+];
+
+/// Extra load-time and FPS mods taken from OneClient's performance set
+/// (the Polyfrost/OneLauncher bundle metadata): C2ME, ScalableLux, Async
+/// Logger, Gnetum, Ixeris, and ModernFix. C2ME and Async Logger cut startup
+/// waits, ScalableLux and Gnetum speed up chunk light and rendering, Ixeris
+/// trims wasted work, and ModernFix speeds up mod loading. Each one is skipped
+/// when it has no build for this Minecraft version.
+pub const ONECLIENT_PERF_MODS: &[&str] = &[
+    "c2me-fabric",
+    "scalablelux",
+    "asynclogger",
+    "gnetum",
+    "ixeris",
+    "modernfix",
 ];
 
 #[derive(Debug, Clone)]
@@ -542,7 +558,9 @@ fn install_modrinth_file(
 
 /// Download the newest Fabric build of each mod that has one for this game version.
 /// A mod with no build for the version (or a failed download) is skipped so the
-/// launch still works on every Minecraft version Fabric supports.
+/// launch still works on every Minecraft version Fabric supports. The mods are
+/// checked and downloaded together so a launch waits for one round of requests
+/// instead of one round for each mod.
 pub fn install_fps_mods(
     client: &Client,
     game_dir: &Path,
@@ -551,13 +569,43 @@ pub fn install_fps_mods(
     let mods_dir = game_dir.join("mods");
     fs::create_dir_all(&mods_dir).with_context(|| format!("Could not create {}", mods_dir.display()))?;
 
-    let mut installed = Vec::new();
-    for slug in FPS_MODS {
-        if let Ok(Some(install)) = install_optional(client, &mods_dir, slug, mc_version, "fabric") {
-            installed.push(install);
+    let mut slugs: Vec<&str> = FPS_MODS.to_vec();
+    slugs.extend_from_slice(ONECLIENT_PERF_MODS);
+    Ok(install_in_parallel(
+        client,
+        &mods_dir,
+        &slugs,
+        mc_version,
+        "fabric",
+    ))
+}
+
+/// Install every mod that has a matching build, in parallel. Each worker owns
+/// its own output slot and writes only its own files, so no lock is held while
+/// the network is in use. Results keep the order of `slugs`.
+fn install_in_parallel(
+    client: &Client,
+    mods_dir: &Path,
+    slugs: &[&str],
+    mc_version: &str,
+    loader_name: &str,
+) -> Vec<ModInstall> {
+    let slots: Vec<Mutex<Option<ModInstall>>> = slugs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for (slug, slot) in slugs.iter().zip(slots.iter()) {
+            scope.spawn(move || {
+                if let Ok(Some(install)) =
+                    install_optional(client, mods_dir, slug, mc_version, loader_name)
+                {
+                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(install);
+                }
+            });
         }
-    }
-    Ok(installed)
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().ok().flatten())
+        .collect()
 }
 
 /// Optional FPS mods that have Forge and NeoForge builds on Modrinth.
@@ -584,13 +632,13 @@ pub fn install_fps_mods_for(
     };
     let mods_dir = game_dir.join("mods");
     fs::create_dir_all(&mods_dir).with_context(|| format!("Could not create {}", mods_dir.display()))?;
-    let mut installed = Vec::new();
-
-    for slug in FORGE_FPS_MODS {
-        if let Ok(Some(install)) = install_optional(client, &mods_dir, slug, mc_version, loader_name) {
-            installed.push(install);
-        }
-    }
+    let mut installed = install_in_parallel(
+        client,
+        &mods_dir,
+        FORGE_FPS_MODS,
+        mc_version,
+        loader_name,
+    );
 
     for slug in FORGE_RENDER_MODS {
         if let Ok(Some(install)) = install_optional(client, &mods_dir, slug, mc_version, loader_name) {
@@ -1232,7 +1280,7 @@ mod tests {
         assert!(!bundled_mod_supports("1.8.9"));
         assert!(!bundled_mod_supports("26.5"));
         assert!(is_bundled_mod_name("noir-client-0.2.0.jar"));
-        assert!(is_bundled_mod_name("noir-client-0.3.0+mc1.21.4.jar"));
+        assert!(is_bundled_mod_name("noir-client-0.4.0+mc1.21.4.jar"));
         assert!(!is_bundled_mod_name("sodium-0.6.jar"));
     }
 
@@ -1242,7 +1290,7 @@ mod tests {
         let mods = dir.join("mods");
         fs::write(mods.join("noir-client-0.1.0.jar"), b"old").unwrap();
         fs::write(mods.join("noir-client-0.2.0.jar.disabled"), b"off").unwrap();
-        fs::write(mods.join("noir-client-0.3.0+mc1.20.1.jar"), b"other").unwrap();
+        fs::write(mods.join("noir-client-0.4.0+mc1.20.1.jar"), b"other").unwrap();
         fs::write(mods.join("sodium.jar"), b"keep").unwrap();
         let build = bundled_mod_for("1.21.4").unwrap();
         let install = install_bundled_mod(&dir, build).unwrap();
@@ -1250,7 +1298,7 @@ mod tests {
         assert!(mods.join(build.filename).is_file());
         assert!(!mods.join("noir-client-0.1.0.jar").exists());
         assert!(!mods.join("noir-client-0.2.0.jar.disabled").exists());
-        assert!(!mods.join("noir-client-0.3.0+mc1.20.1.jar").exists());
+        assert!(!mods.join("noir-client-0.4.0+mc1.20.1.jar").exists());
         assert!(mods.join("sodium.jar").is_file());
         assert!(!install_bundled_mod(&dir, build).unwrap().downloaded);
 
@@ -1289,6 +1337,42 @@ mod tests {
         for bad in ["", "mod.zip", "../evil.jar", "a/b.jar", "a\\b.jar", ".hidden.jar", "mod.jar.exe"] {
             assert!(safe_jar_filename(bad).is_err(), "`{bad}` should fail");
         }
+    }
+
+    #[test]
+    fn fabric_auto_mods_include_the_oneclient_performance_picks() {
+        let mut seen = HashSet::new();
+        let auto: Vec<&str> = FPS_MODS
+            .iter()
+            .chain(ONECLIENT_PERF_MODS.iter())
+            .copied()
+            .collect();
+        for slug in &auto {
+            assert!(seen.insert(*slug), "{slug} is listed twice");
+            assert!(
+                slug.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{slug} is not a Modrinth slug"
+            );
+        }
+        for slug in [
+            "fabric-api",
+            "sodium",
+            "c2me-fabric",
+            "scalablelux",
+            "asynclogger",
+            "gnetum",
+            "ixeris",
+            "modernfix",
+        ] {
+            assert!(auto.contains(&slug), "{slug} should be installed on Fabric");
+        }
+        // ModernFix is already on the Forge list; the Fabric-only picks stay on Fabric.
+        for slug in ["c2me-fabric", "scalablelux", "asynclogger", "gnetum", "ixeris"] {
+            assert!(!FORGE_FPS_MODS.contains(&slug), "{slug} is not a Forge auto mod");
+        }
+        assert!(FORGE_FPS_MODS.contains(&"modernfix"));
+        assert_eq!(ONECLIENT_PERF_MODS.len(), 6);
     }
 
     #[test]

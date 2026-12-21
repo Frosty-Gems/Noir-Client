@@ -1,6 +1,6 @@
 # Noir Client mod (Fabric, Minecraft 1.14 to 26.4.1)
 
-Client-side Fabric mod with a full in-game menu, a drag-and-drop HUD editor,
+Client-side Fabric mod with an original OneConfig-style in-game menu, a drag-and-drop HUD editor,
 FPS presets, toggle sprint and sneak, zoom, fullbright, and particle cosmetics.
 
 The mod is built for **every Minecraft release that Fabric Loader supports**: 1.14 to 26.4.1
@@ -31,10 +31,10 @@ cd mod
 export JAVA_HOME=/path/to/jdk-25
 ./gradlew build -Pbuild=1.21.4        # default target when -Pbuild is omitted
 ./gradlew build -Pbuild=1.14.4        # any target from builds.txt
-ls build/libs/noir-client-0.3.0+mc*.jar
+ls build/libs/noir-client-0.4.0+mc*.jar
 ```
 
-The jar is `build/libs/noir-client-0.3.0+mc<target>.jar`. Its `fabric.mod.json` carries the
+The jar is `build/libs/noir-client-0.4.0+mc<target>.jar`. Its `fabric.mod.json` carries the
 matching `minecraft` range (for example `>=1.14 <1.15` or `>=1.21.9 <26`), the minimum Java
 version, and the mixin compatibility level. Put it in the Minecraft `mods/` folder with
 Fabric API for that Minecraft version (exact versions in `builds.txt`) and the mods the
@@ -44,10 +44,25 @@ launcher installs. After a change, copy the jars to `launcher/assets/noir-mods/`
 
 `Right Shift` opens the Noir menu above the game without pausing. `Right Shift` or `Esc` closes it.
 
-- **Backdrop:** blurred and darkened game view, dark panel with a pink accent.
-- **Sidebar:** All modules, HUD, Movement, Performance, and Visual. Key hints sit at the bottom.
-- **Header:** category name, module count, and a search box (`Ctrl+F` focuses it). Search filters by name, description, or category.
-- **Module rows:** a name, one line of description, and a toggle switch (ON/OFF). Click a row to switch it on or off. The list scrolls with the mouse wheel. `K` and `C` key chips show the matching key binds.
+The shell follows the OneConfig layout (sidebar with a logo, pages, a top search box, and module cards) and is written as our own code. The logo mark is drawn in the game (a dark N on an accent tile, with a cyan corner dot on large sizes); no Polyfrost or OneLauncher code or assets are used.
+
+- **Backdrop:** blurred and darkened game view, dark panel with a purple and pink accent.
+- **Sidebar:** the drawn Noir logo mark, the pages Home, Mods, HUD, Keybinds, and Profiles, and key hints at the bottom. A search box (`Ctrl+F` focuses it) sits at the top of the content area and searches across all modules; type in it to see matching modules from every group.
+- **Home:** a hero line, quick actions (FPS preset, HUD editor, Profiles), stat tiles (modules, FPS preset, profile), and links to the mod groups.
+- **Mods:** a grid of four mod cards (Noir HUD, Performance, Movement, Visual) with an on/total count. Click a card to open its settings page with a **Back** button, module rows with toggle switches (click to switch on or off), FPS preset buttons, and the HUD layout **Open** button. The list scrolls with the mouse wheel; `K` and `C` key chips show the matching key binds.
+- **HUD:** HUD element toggles and the button that opens the HUD editor.
+- **Keybinds:** the key list (`Right Shift`, `Ctrl+F`, `K`, `C`).
+- **Profiles:** Default, Competitive, and Cinematic. Applying one sets its FPS preset and options, saves the profile name in `config/noir-client.json`, and turns toggle sneak off. Toggling a module or choosing an FPS preset sets the profile to `Custom`.
+
+## Pages and profiles
+
+| Profile | HUD elements | Cosmetics | Toggle sprint | Fullbright | FPS preset |
+| --- | --- | --- | --- | --- | --- |
+| Default | All on | on | off | off | Balanced |
+| Competitive | FPS, keystrokes, CPS | off | on | on | Competitive |
+| Cinematic | Cosmetic line only | on | off | off | Balanced |
+
+Zoom stays on in every profile, and toggle sneak is set off when a profile is applied. Profiles only change client settings and the FPS preset; the game's FOV, brightness, and key binds are not touched.
 
 | Category | Module | What it does |
 | --- | --- | --- |
@@ -70,7 +85,7 @@ launcher installs. After a change, copy the jars to `launcher/assets/noir-mods/`
 
 Open **HUD layout** from the HUD category (or All modules) and press **Open**.
 
-- The menu hides and a slim top bar on the right shows **HUD EDITOR**, **Reset layout**, and **Done**. The bar stays clear of the top-left HUD elements on small windows.
+- The menu hides and a slim top bar on the right shows the drawn logo mark, **HUD EDITOR**, **Reset layout**, and **Done**. The bar stays clear of the top-left HUD elements on small windows.
 - Every HUD element is drawn on screen with an outline and a name badge. Disabled elements show `(off)` and a dim overlay.
 - Drag any element with the left mouse button. Elements snap to the screen edges within 8 pixels.
 - Positions are saved as fractions of the window size, so they follow window resizes.
@@ -103,6 +118,7 @@ The menu saves to `config/noir-client.json` in the Minecraft run directory:
   "toggleSprint": false,
   "toggleSneak": false,
   "preset": "balanced",
+  "profile": "Default",
   "hudPos": {
     "fps": [0.004, 0.01],
     "coords": [0.004, 0.086]
@@ -157,7 +173,7 @@ compatibility layers in the mod handle the game API changes:
 
 ## Notes
 
-- The big FPS gains come from the open-source mods the launcher installs (Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, plus Fabric API and Cloth Config), not from this mod alone.
+- The big FPS gains come from the open-source mods the launcher installs (Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, plus Fabric API and Cloth Config, and the load-time mods C2ME, ScalableLux, Async Logger, Gnetum, Ixeris, and ModernFix from OneClient's performance bundle), not from this mod alone.
 - The client mixins are small: `KeyBindingMixin` makes the sneak key read as held while toggle sneak is on, `MouseMixin` feeds the CPS counter, and `HudMixin` (1.14 only) calls the HUD draw. No packets are sent by any of them.
 - `HudRenderCallback` and the key binding helper are deprecated in newer Fabric API versions but still work on 1.15–1.21.11. 26.x uses the current HUD element registry and key mapping helper. They keep the mod small.
-- Everything here is our own code. The menu idea follows common client-menu layouts (Feather and Mako were used as reading material only); no third-party code or assets were copied.
+- Everything here is our own code. The menu idea follows common client-menu layouts (Feather and Mako were used as reading material only, and the OneConfig layout was rebuilt from scratch); no third-party code or assets were copied. OneLauncher is GPL-3.0-only and OneConfig is LGPL-3.0 with branding terms, so neither is bundled or linked.

@@ -1,9 +1,12 @@
 //! Launch tuning for every Minecraft version.
 //!
 //! Two parts:
-//! - JVM flags for the G1 garbage collector. They work on Java 8 through Java 25;
-//!   `-XX:+IgnoreUnrecognizedVMOptions` makes older or newer Java skip flags it
-//!   does not know instead of failing to start.
+//! - JVM flags that adapt to the computer and the Java version. The choices
+//!   follow OneLauncher's launch tuning: a small initial heap, ZGC on Java 21+
+//!   when the computer has many cores and enough RAM for the heap, G1GC
+//!   otherwise, compact object headers on Java 24+, and the vector module on
+//!   Java 21+. `-XX:+IgnoreUnrecognizedVMOptions` stays first so older or newer
+//!   Java skips flags it does not know instead of failing to start.
 //! - Video option presets written to `options.txt`, with formats chosen by the
 //!   Minecraft era (legacy, mid, modern) so the game reads the right types.
 
@@ -67,17 +70,35 @@ impl Default for LaunchOptimization {
     }
 }
 
+/// ZGC needs Java 21+, 12+ cores, an 8 GB heap, and RAM for three heap copies.
+const ZGC_MIN_JAVA: u32 = 21;
+const ZGC_MIN_CORES: u32 = 12;
+const ZGC_MIN_HEAP_MB: u32 = 8192;
+const ZGC_RAM_PER_HEAP: u64 = 3;
+/// Compact object headers start on Java 24 (experimental on 24, stable on 25).
+const COMPACT_HEADERS_MIN_JAVA: u32 = 24;
+/// Small initial heap: the JVM grows it on demand instead of starting large.
+const INITIAL_HEAP_MB: u32 = 512;
+
 /// Cross-version G1GC flags. Safe on Java 8, 17, 21, and 25.
 pub fn jvm_args() -> Vec<String> {
+    let mut flags = vec!["-XX:+IgnoreUnrecognizedVMOptions".to_owned()];
+    for flag in g1_flags() {
+        push_flag(&mut flags, &flag);
+    }
+    flags
+}
+
+/// G1GC flags tuned for short pauses and quick startup. They work on Java 8+.
+fn g1_flags() -> Vec<String> {
     [
-        "-XX:+IgnoreUnrecognizedVMOptions",
         "-XX:+UseG1GC",
         "-XX:+ParallelRefProcEnabled",
         "-XX:+UnlockExperimentalVMOptions",
-        "-XX:+DisableExplicitGC",
+        "-XX:+ExplicitGCInvokesConcurrent",
         "-XX:+PerfDisableSharedMem",
         "-XX:+UseStringDeduplication",
-        "-XX:MaxGCPauseMillis=100",
+        "-XX:MaxGCPauseMillis=50",
         "-XX:G1NewSizePercent=28",
         "-XX:G1HeapRegionSize=8M",
         "-XX:G1ReservePercent=20",
@@ -92,6 +113,182 @@ pub fn jvm_args() -> Vec<String> {
     .iter()
     .map(|flag| (*flag).to_owned())
     .collect()
+}
+
+fn push_flag(flags: &mut Vec<String>, flag: &str) {
+    if !flags.iter().any(|item| item == flag) {
+        flags.push(flag.to_owned());
+    }
+}
+
+fn is_collector_flag(arg: &str) -> bool {
+    const COLLECTORS: [&str; 8] = [
+        "UseG1GC",
+        "UseZGC",
+        "UseShenandoahGC",
+        "UseParallelGC",
+        "UseParallelOldGC",
+        "UseSerialGC",
+        "UseEpsilonGC",
+        "UseConcMarkSweepGC",
+    ];
+    let Some(option) = arg.trim().strip_prefix("-XX:") else {
+        return false;
+    };
+    let option = option
+        .strip_prefix('+')
+        .or_else(|| option.strip_prefix('-'))
+        .unwrap_or(option);
+    let name = option.split('=').next().unwrap_or(option);
+    COLLECTORS.contains(&name)
+}
+
+fn is_heap_flag(arg: &str) -> bool {
+    let arg = arg.trim();
+    arg.starts_with("-Xmx")
+        || arg.starts_with("-XX:MaxHeapSize=")
+        || arg.starts_with("-XX:SoftMaxHeapSize=")
+}
+
+/// Heap size in megabytes from text such as `2G`, `4096M`, or `2G` output of
+/// `config::parse_memory`. Falls back to 2048 MB for text it cannot read.
+pub fn memory_mb(raw: &str) -> u32 {
+    let text = raw.trim();
+    let digits_end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let amount: u32 = text[..digits_end].parse().unwrap_or(2048);
+    let unit = text[digits_end..].trim().to_ascii_uppercase();
+    let megabytes = match unit.as_str() {
+        "G" | "GB" => amount.saturating_mul(1024),
+        "K" | "KB" => amount / 1024,
+        _ => amount,
+    };
+    megabytes.max(256)
+}
+
+/// Logical CPU cores on this computer.
+pub fn cpu_cores() -> u32 {
+    std::thread::available_parallelism()
+        .map(|count| count.get() as u32)
+        .unwrap_or(1)
+}
+
+/// Total physical memory in megabytes, when the operating system can tell us.
+#[cfg(windows)]
+pub fn total_ram_mb() -> Option<u64> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct MemoryStatusEx {
+        dwLength: u32,
+        dwMemoryLoad: u32,
+        ullTotalPhys: u64,
+        ullAvailPhys: u64,
+        ullTotalPageFile: u64,
+        ullAvailPageFile: u64,
+        ullTotalVirtual: u64,
+        ullAvailVirtual: u64,
+        ullAvailExtendedVirtual: u64,
+    }
+
+    extern "system" {
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dwLength: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: the structure is plain data with its size set, as the API requires.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then(|| status.ullTotalPhys / (1024 * 1024))
+}
+
+/// Total physical memory in megabytes, when the operating system can tell us.
+#[cfg(target_os = "linux")]
+pub fn total_ram_mb() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kilobytes: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kilobytes / 1024);
+        }
+    }
+    None
+}
+
+/// Total physical memory in megabytes, when the operating system can tell us.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn total_ram_mb() -> Option<u64> {
+    None
+}
+
+/// Adaptive JVM flags for one launch. Pure function so the choices can be tested.
+pub fn jvm_args_for(
+    java_major: u32,
+    mem_max_mb: u32,
+    cores: u32,
+    total_ram_mb: Option<u64>,
+    custom_args: &[String],
+) -> Vec<String> {
+    let mut flags = Vec::new();
+    push_flag(&mut flags, "-XX:+IgnoreUnrecognizedVMOptions");
+    push_flag(&mut flags, &format!("-Xms{}M", mem_max_mb.min(INITIAL_HEAP_MB)));
+
+    let collector_chosen = custom_args.iter().any(|arg| is_collector_flag(arg));
+    let heap_chosen = custom_args.iter().any(|arg| is_heap_flag(arg));
+    let use_zgc = !collector_chosen
+        && java_major >= ZGC_MIN_JAVA
+        && cores >= ZGC_MIN_CORES
+        && mem_max_mb >= ZGC_MIN_HEAP_MB
+        && total_ram_mb.is_some_and(|ram| ram / ZGC_RAM_PER_HEAP >= u64::from(mem_max_mb));
+    let use_g1 = !collector_chosen && !use_zgc && java_major >= 8;
+
+    if use_zgc {
+        push_flag(&mut flags, "-XX:+UseZGC");
+        if java_major <= 22 {
+            // Generational ZGC is opt-in on Java 21 and 22; it is the default from 23 on.
+            push_flag(&mut flags, "-XX:+ZGenerational");
+        }
+        if !heap_chosen {
+            push_flag(&mut flags, &format!("-XX:SoftMaxHeapSize={}M", mem_max_mb / 2));
+        }
+    } else if use_g1 {
+        for flag in g1_flags() {
+            push_flag(&mut flags, &flag);
+        }
+    }
+
+    if java_major >= COMPACT_HEADERS_MIN_JAVA {
+        if java_major == 24 {
+            push_flag(&mut flags, "-XX:+UnlockExperimentalVMOptions");
+        }
+        push_flag(&mut flags, "-XX:+UseCompactObjectHeaders");
+    }
+
+    if java_major >= 21 {
+        push_flag(&mut flags, "--add-modules=jdk.incubator.vector");
+    }
+
+    flags
+}
+
+/// Adaptive flags for this computer and this launch.
+pub fn tuned_jvm_args(memory: &str, java_major: u32, custom_args: &[String]) -> Vec<String> {
+    jvm_args_for(
+        java_major,
+        memory_mb(memory),
+        cpu_cores(),
+        total_ram_mb(),
+        custom_args,
+    )
 }
 
 /// `options.txt` key format for a Minecraft version.
@@ -334,6 +531,115 @@ mod tests {
             .position(|arg| arg == "-XX:G1NewSizePercent=28")
             .unwrap();
         assert!(unlock < experimental);
+    }
+
+    #[test]
+    fn adaptive_flags_use_g1_on_small_or_old_machines() {
+        let g1 = jvm_args_for(17, 4096, 8, Some(16384), &[]);
+        assert!(g1.contains(&"-XX:+UseG1GC".to_owned()));
+        assert!(!g1.contains(&"-XX:+UseZGC".to_owned()));
+        assert!(g1.contains(&"-Xms512M".to_owned()));
+        assert!(g1.contains(&"-XX:MaxGCPauseMillis=50".to_owned()));
+        assert!(g1.contains(&"-XX:+ExplicitGCInvokesConcurrent".to_owned()));
+        assert!(!g1.iter().any(|flag| flag.contains("CompactObjectHeaders")));
+        assert!(!g1.iter().any(|flag| flag.contains("incubator.vector")));
+
+        // Java 8 keeps working, and the ignore flag comes first.
+        let java8 = jvm_args_for(8, 2048, 4, None, &[]);
+        assert_eq!(java8[0], "-XX:+IgnoreUnrecognizedVMOptions");
+        assert!(java8.contains(&"-XX:+UseG1GC".to_owned()));
+        assert!(java8.contains(&"-Xms512M".to_owned()));
+
+        // Small heaps clamp the initial heap to the maximum heap.
+        let tiny = jvm_args_for(17, 256, 4, None, &[]);
+        assert!(tiny.contains(&"-Xms256M".to_owned()));
+
+        // A 4 GB heap stays on G1 even on a big computer.
+        let small = jvm_args_for(21, 4096, 16, Some(65536), &[]);
+        assert!(small.contains(&"-XX:+UseG1GC".to_owned()));
+        assert!(!small.contains(&"-XX:+UseZGC".to_owned()));
+    }
+
+    #[test]
+    fn adaptive_flags_use_zgc_on_big_machines() {
+        let zgc = jvm_args_for(21, 8192, 12, Some(32768), &[]);
+        assert!(zgc.contains(&"-XX:+UseZGC".to_owned()));
+        assert!(zgc.contains(&"-XX:+ZGenerational".to_owned()));
+        assert!(zgc.contains(&"-XX:SoftMaxHeapSize=4096M".to_owned()));
+        assert!(zgc.contains(&"-Xms512M".to_owned()));
+        assert!(zgc.contains(&"--add-modules=jdk.incubator.vector".to_owned()));
+        assert!(!zgc.contains(&"-XX:+UseG1GC".to_owned()));
+
+        // Generational ZGC is the default from Java 23 on.
+        let newer = jvm_args_for(25, 8192, 16, Some(32768), &[]);
+        assert!(newer.contains(&"-XX:+UseZGC".to_owned()));
+        assert!(!newer.contains(&"-XX:+ZGenerational".to_owned()));
+
+        // Not enough RAM, or too few cores: stay on G1.
+        assert!(jvm_args_for(21, 8192, 16, Some(16384), &[]).contains(&"-XX:+UseG1GC".to_owned()));
+        assert!(jvm_args_for(21, 8192, 8, Some(65536), &[]).contains(&"-XX:+UseG1GC".to_owned()));
+        assert!(jvm_args_for(21, 8192, 12, None, &[]).contains(&"-XX:+UseG1GC".to_owned()));
+
+        // Java 17 never gets ZGC, even with a big heap and many cores.
+        assert!(jvm_args_for(17, 8192, 16, Some(65536), &[]).contains(&"-XX:+UseG1GC".to_owned()));
+
+        // A collector or heap size chosen by the user is respected.
+        let custom = vec![
+            "-XX:+UseShenandoahGC".to_owned(),
+            "-Xmx12G".to_owned(),
+        ];
+        let kept = jvm_args_for(21, 8192, 16, Some(65536), &custom);
+        assert!(!kept.contains(&"-XX:+UseZGC".to_owned()));
+        assert!(!kept.contains(&"-XX:+UseG1GC".to_owned()));
+        let heap = jvm_args_for(21, 8192, 16, Some(65536), &["-Xmx12G".to_owned()]);
+        assert!(heap.contains(&"-XX:+UseZGC".to_owned()));
+        assert!(!heap.iter().any(|flag| flag.starts_with("-XX:SoftMaxHeapSize=")));
+    }
+
+    #[test]
+    fn compact_object_headers_start_on_java_24() {
+        let java21 = jvm_args_for(21, 2048, 4, None, &[]);
+        assert!(!java21.iter().any(|flag| flag.contains("UseCompactObjectHeaders")));
+        assert!(java21.contains(&"--add-modules=jdk.incubator.vector".to_owned()));
+
+        let java24 = jvm_args_for(24, 2048, 4, None, &[]);
+        assert!(java24.contains(&"-XX:+UseCompactObjectHeaders".to_owned()));
+        assert!(java24.contains(&"-XX:+UnlockExperimentalVMOptions".to_owned()));
+        assert!(java24.contains(&"--add-modules=jdk.incubator.vector".to_owned()));
+        assert_eq!(
+            java24
+                .iter()
+                .filter(|flag| *flag == "-XX:+UnlockExperimentalVMOptions")
+                .count(),
+            1
+        );
+        assert_eq!(
+            java24
+                .iter()
+                .filter(|flag| *flag == "-XX:+IgnoreUnrecognizedVMOptions")
+                .count(),
+            1
+        );
+
+        let java25 = jvm_args_for(25, 2048, 4, None, &[]);
+        assert!(java25.contains(&"-XX:+UseCompactObjectHeaders".to_owned()));
+
+        // ZGC on a big machine also gets compact headers and keeps the ignore flag first.
+        let big = jvm_args_for(25, 8192, 16, Some(65536), &[]);
+        assert_eq!(big[0], "-XX:+IgnoreUnrecognizedVMOptions");
+        assert!(big.contains(&"-XX:+UseCompactObjectHeaders".to_owned()));
+    }
+
+    #[test]
+    fn memory_text_converts_to_megabytes() {
+        assert_eq!(memory_mb("2G"), 2048);
+        assert_eq!(memory_mb("4096M"), 4096);
+        assert_eq!(memory_mb("1G"), 1024);
+        assert_eq!(memory_mb("512"), 512);
+        assert_eq!(memory_mb("1G"), 1024);
+        assert_eq!(memory_mb("garbage"), 2048);
+        assert_eq!(memory_mb("64K"), 256);
+        assert_eq!(jvm_args_for(21, memory_mb("4G"), 4, None, &[])[1], "-Xms512M");
     }
 
     #[test]

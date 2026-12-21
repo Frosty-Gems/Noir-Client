@@ -344,7 +344,7 @@ fn verify_file(path: &Path, checksums: &Checksums<'_>) -> Result<bool> {
     Ok(true)
 }
 
-fn fetch_json<T: for<'de> Deserialize<'de>>(client: &Client, url: &str) -> Result<T> {
+fn fetch_json_text(client: &Client, url: &str) -> Result<String> {
     let response = client
         .get(url)
         .send()
@@ -358,10 +358,84 @@ fn fetch_json<T: for<'de> Deserialize<'de>>(client: &Client, url: &str) -> Resul
             text.trim().chars().take(160).collect::<String>()
         );
     }
+    Ok(text)
+}
+
+fn fetch_json<T: for<'de> Deserialize<'de>>(client: &Client, url: &str) -> Result<T> {
+    let text = fetch_json_text(client, url)?;
     serde_json::from_str(&text).with_context(|| format!("Unexpected JSON from {url}"))
 }
 
+/// Version data changes rarely. A fresh local copy saves two network round
+/// trips on every launch so the game can start sooner.
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+fn cache_dir() -> PathBuf {
+    crate::config::noir_root().join("cache")
+}
+
+/// Cache file for a URL. The name is a hash, so any URL is safe on disk.
+fn cache_file_for(url: &str) -> PathBuf {
+    let digest = Sha1::digest(url.as_bytes());
+    cache_dir().join(format!("{}.json", hex::encode(digest)))
+}
+
+/// Text of a saved copy, when it is younger than `max_age`.
+fn read_cache_text(path: &Path, max_age: std::time::Duration) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    let age = metadata.modified().ok()?.elapsed().ok()?;
+    if age > max_age {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn write_cache_text(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, text);
+}
+
+/// Fetch JSON with a short-lived local cache. A saved copy is used while it is
+/// fresh, and an older saved copy is the fallback when the network is down.
+fn fetch_json_cached<T: for<'de> Deserialize<'de>>(
+    client: &Client,
+    url: &str,
+    max_age: std::time::Duration,
+) -> Result<T> {
+    let path = cache_file_for(url);
+    if let Some(text) = read_cache_text(&path, max_age) {
+        if let Ok(value) = serde_json::from_str(&text) {
+            return Ok(value);
+        }
+    }
+    match fetch_json_text(client, url) {
+        Ok(text) => {
+            write_cache_text(&path, &text);
+            serde_json::from_str(&text).with_context(|| format!("Unexpected JSON from {url}"))
+        }
+        Err(error) => {
+            if let Ok(text) = fs::read_to_string(&path) {
+                if let Ok(value) = serde_json::from_str(&text) {
+                    return Ok(value);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Prepare files and return the full Java command. Does not start the game.
+/// Fetch a URL's JSON without using the saved copy, then replace the saved
+/// copy. Used when the saved manifest is too old to list the wanted version.
+fn fetch_json_refresh<T: for<'de> Deserialize<'de>>(client: &Client, url: &str) -> Result<T> {
+    let path = cache_file_for(url);
+    let text = fetch_json_text(client, url)?;
+    write_cache_text(&path, &text);
+    serde_json::from_str(&text).with_context(|| format!("Unexpected JSON from {url}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     client: &Client,
@@ -381,14 +455,21 @@ pub fn prepare(
     fs::create_dir_all(game_dir)
         .with_context(|| format!("Could not create game directory {}", game_dir.display()))?;
 
-    note(progress, format!("Fetching Minecraft {mc_version} manifest..."));
-    let manifest: VersionManifest = fetch_json(client, VERSION_MANIFEST_URL)?;
+    note(progress, format!("Reading Minecraft {mc_version} manifest..."));
+    let mut manifest: VersionManifest = fetch_json_cached(client, VERSION_MANIFEST_URL, CACHE_TTL)?;
+    if !manifest.versions.iter().any(|version| version.id == mc_version) {
+        // A saved copy can be up to 6 hours old. Ask Mojang again once so a
+        // version released today still launches.
+        if let Ok(fresh) = fetch_json_refresh::<VersionManifest>(client, VERSION_MANIFEST_URL) {
+            manifest = fresh;
+        }
+    }
     let entry = manifest
         .versions
         .iter()
         .find(|version| version.id == mc_version)
         .with_context(|| format!("Minecraft version {mc_version} was not found in the manifest"))?;
-    let version: VersionJson = fetch_json(client, &entry.url)?;
+    let version: VersionJson = fetch_json_cached(client, &entry.url, CACHE_TTL)?;
 
     let version_dir = game_dir.join("versions").join(mc_version);
     fs::create_dir_all(&version_dir)?;
@@ -741,10 +822,22 @@ pub fn prepare(
         .map(|found| found.main_class.clone())
         .unwrap_or_else(|| version.main_class.clone());
 
+    // Pick the Java version this game version needs. Download a private runtime when missing.
+    let required_java = version
+        .java_version
+        .as_ref()
+        .and_then(|java| java.major_version)
+        .map(normalize_java_major)
+        .unwrap_or_else(|| required_java_for(mc_version));
+
     let mut args = Vec::new();
     args.push(format!("-Xmx{memory}"));
     if optimize.jvm {
-        args.extend(crate::optimize::jvm_args());
+        args.extend(crate::optimize::tuned_jvm_args(
+            memory,
+            required_java,
+            extra_jvm_args,
+        ));
     }
     args.extend(jvm_args);
     for extra in extra_jvm_args {
@@ -756,13 +849,6 @@ pub fn prepare(
     args.push(main_class.clone());
     args.extend(game_args);
 
-    // Pick the Java version this game version needs. Download a private runtime when missing.
-    let required_java = version
-        .java_version
-        .as_ref()
-        .and_then(|java| java.major_version)
-        .map(normalize_java_major)
-        .unwrap_or_else(|| required_java_for(mc_version));
     let java = match find_java_for(required_java) {
         Some(java) => Some(java),
         None => match install_java(client, required_java, progress) {
@@ -2017,8 +2103,24 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 }
 
 fn extract_natives(jar_path: &Path, natives_dir: &Path) -> Result<()> {
+    // Each library writes a small stamp with its file size and change time after
+    // its natives are unpacked. Next launch the same jar is skipped, which saves
+    // opening and rewriting every native jar before the game can start. Repair
+    // clears the natives folder, stamps included, so a full unpack still runs
+    // when the user asks for one.
+    let metadata = fs::metadata(jar_path)?;
+    let stamp = natives_dir.join(format!(
+        ".noir-natives-{}.txt",
+        &hex::encode(Sha1::digest(jar_path.to_string_lossy().as_bytes()))[..16]
+    ));
+    let want = format!("{}:{}", metadata.len(), modified_nanos(&metadata));
+    if natives_stamp_ok(&stamp, natives_dir, &want) {
+        return Ok(());
+    }
+
     let file = File::open(jar_path)?;
     let mut archive = ZipArchive::new(file)?;
+    let mut extracted: Vec<String> = Vec::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         if entry.is_dir() {
@@ -2044,8 +2146,45 @@ fn extract_natives(jar_path: &Path, natives_dir: &Path) -> Result<()> {
         }
         let mut out = File::create(&output)?;
         io::copy(&mut entry, &mut out)?;
+        extracted.push(name);
     }
+    let mut stamp_text = want;
+    for name in &extracted {
+        stamp_text.push('\n');
+        stamp_text.push_str(name);
+    }
+    let _ = fs::write(&stamp, stamp_text);
     Ok(())
+}
+
+/// True when the stamp matches this jar and every native file it lists is still
+/// in the natives folder. A deleted or quarantined file makes the next launch
+/// unpack again instead of starting with a missing library.
+fn natives_stamp_ok(stamp: &Path, natives_dir: &Path, want: &str) -> bool {
+    let Ok(text) = fs::read_to_string(stamp) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(want) {
+        return false;
+    }
+    let mut count = 0;
+    for name in lines.filter(|line| !line.is_empty()) {
+        count += 1;
+        if !natives_dir.join(name).is_file() {
+            return false;
+        }
+    }
+    count > 0
+}
+
+fn modified_nanos(metadata: &fs::Metadata) -> u128 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_nanos())
+        .unwrap_or(0)
 }
 
 /// Offline-mode UUID in the standard version-3 format. For local development only.
@@ -2302,6 +2441,86 @@ mod tests {
         assert!(!supports_quick_play("1.8.9"));
         assert!(supports_quick_play("24w14a"));
         assert!(!supports_quick_play("b1.7.3"));
+    }
+
+    #[test]
+    fn version_cache_reads_fresh_files_and_rejects_broken_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "noir-mc-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manifest.json");
+        write_cache_text(&path, r#"{"latest":{"release":"1.21.4"}}"#);
+
+        let fresh = read_cache_text(&path, std::time::Duration::from_secs(3600));
+        assert!(fresh.is_some());
+        let parsed: Value = serde_json::from_str(&fresh.unwrap()).unwrap();
+        assert_eq!(parsed["latest"]["release"], "1.21.4");
+
+        // Zero age means no saved copy is used.
+        let expired = read_cache_text(&path, std::time::Duration::ZERO);
+        assert!(expired.is_none());
+
+        // A damaged file is ignored instead of stopping the launch.
+        fs::write(&path, "{not json").unwrap();
+        let broken: Result<Value, _> = serde_json::from_str(&fs::read_to_string(&path).unwrap());
+        assert!(broken.is_err());
+
+        // Cache names are stable, differ by URL, and end in .json.
+        let first = cache_file_for("https://example.test/a.json");
+        let second = cache_file_for("https://example.test/b.json");
+        assert_eq!(first, cache_file_for("https://example.test/a.json"));
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("json"));
+        assert_eq!(first.parent().and_then(|parent| parent.file_name()), Some(std::ffi::OsStr::new("cache")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_stamps_skip_ready_files_and_repair_missing_ones() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "noir-natives-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("lib-natives.jar");
+        {
+            let file = File::create(&jar).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("demo.dll", options).unwrap();
+            writer.write_all(b"native").unwrap();
+            writer.finish().unwrap();
+        }
+        let natives = dir.join("natives");
+        fs::create_dir_all(&natives).unwrap();
+        extract_natives(&jar, &natives).unwrap();
+        let dll = natives.join("demo.dll");
+        assert!(dll.is_file());
+
+        // A second call trusts the stamp and does not rewrite the file.
+        let before = fs::metadata(&dll).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        extract_natives(&jar, &natives).unwrap();
+        let after = fs::metadata(&dll).unwrap().modified().unwrap();
+        assert_eq!(before, after, "stamp should skip a second unpack");
+
+        // A missing file invalidates the stamp, so the next launch unpacks again.
+        fs::remove_file(&dll).unwrap();
+        extract_natives(&jar, &natives).unwrap();
+        assert!(dll.is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
