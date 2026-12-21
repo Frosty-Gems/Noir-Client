@@ -1,12 +1,20 @@
 package dev.noir.client;
 
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.gui.Element;
-import net.minecraft.client.gui.screen.Screen;
-import net.minecraft.client.gui.widget.TextFieldWidget;
-import net.minecraft.text.Text;
-import org.lwjgl.glfw.GLFW;
+//#if MC >= 260000
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+//#elseif MC >= 12000
+import net.minecraft.client.gui.GuiGraphics;
+//#elseif MC >= 11600
+import com.mojang.blaze3d.vertex.PoseStack;
+//#endif
+//#if MC >= 12109
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+//#endif
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.Screen;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -49,7 +57,20 @@ public final class NoirMenuScreen extends Screen {
 	private static final int DARK_TEXT = 0xFF140B18;
 	private static final int SIDEBAR_WIDTH = 162;
 
-	private record Hit(int x1, int y1, int x2, int y2, Runnable action) {
+	private static final class Hit {
+		private final int x1;
+		private final int y1;
+		private final int x2;
+		private final int y2;
+		private final Runnable action;
+
+		private Hit(int x1, int y1, int x2, int y2, Runnable action) {
+			this.x1 = x1;
+			this.y1 = y1;
+			this.x2 = x2;
+			this.y2 = y2;
+			this.action = action;
+		}
 	}
 
 	private static final class Module {
@@ -84,14 +105,14 @@ public final class NoirMenuScreen extends Screen {
 	private String dragKey = null;
 	private int dragOffsetX = 0;
 	private int dragOffsetY = 0;
-	private TextFieldWidget searchField;
+	private EditBox searchField;
 	private int contentLeft = 0;
 	private int contentRight = 0;
 	private int contentTop = 0;
 	private int contentBottom = 0;
 
 	public NoirMenuScreen() {
-		super(Text.literal("Noir Client"));
+		super(Compat.txt("Noir Client"));
 	}
 
 	public boolean isEditingHud() {
@@ -99,7 +120,7 @@ public final class NoirMenuScreen extends Screen {
 	}
 
 	@Override
-	public boolean shouldPause() {
+	public boolean isPauseScreen() {
 		return false;
 	}
 
@@ -107,18 +128,30 @@ public final class NoirMenuScreen extends Screen {
 	protected void init() {
 		buildModules();
 		int[] layout = searchLayout();
-		searchField = new TextFieldWidget(textRenderer, layout[0] + 6, layout[1] + 3, Math.max(60, layout[2] - 12), 18,
-				Text.literal("Search modules"));
-		searchField.setDrawsBackground(false);
-		searchField.setPlaceholder(Text.literal("Search modules...").styled(style -> style.withColor(0x7A7A8C)));
-		searchField.setEditableColor(TEXT);
+		int boxWidth = Math.max(60, layout[2] - 12);
+//#if MC >= 11600
+		searchField = new EditBox(font, layout[0] + 6, layout[1] + 3, boxWidth, 18, Compat.txt("Search modules"));
+//#else
+		searchField = new EditBox(font, layout[0] + 6, layout[1] + 3, boxWidth, 18, "Search modules");
+//#endif
+		searchField.setBordered(false);
+//#if MC >= 11904
+		searchField.setHint(Compat.txt("Search modules..."));
+//#endif
+		searchField.setTextColor(0xF5F5FA);
 		searchField.setMaxLength(40);
-		searchField.setChangedListener(text -> {
+		searchField.setResponder(text -> {
 			search = text == null ? "" : text;
 			scroll = 0.0D;
 		});
 		searchField.setVisible(!editingHud);
-		addDrawableChild(searchField);
+//#if MC >= 11700
+		addRenderableWidget(searchField);
+//#elseif MC >= 11600
+		addWidget(searchField);
+//#else
+		addButton(searchField);
+//#endif
 	}
 
 	private void buildModules() {
@@ -177,19 +210,22 @@ public final class NoirMenuScreen extends Screen {
 	// Input
 	// ------------------------------------------------------------------
 
+//#if MC >= 12109
 	@Override
-	public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
-		if (keyCode == GLFW.GLFW_KEY_RIGHT_SHIFT) {
+	public boolean keyPressed(KeyEvent event) {
+		int keyCode = event.key();
+
+		if (keyCode == Keys.MENU) {
 			NoirClient.consumeOpenKey();
-			close();
+			onClose();
 			return true;
 		}
 
-		if (super.keyPressed(keyCode, scanCode, modifiers)) {
+		if (super.keyPressed(event)) {
 			return true;
 		}
 
-		if (keyCode == GLFW.GLFW_KEY_F && (modifiers & GLFW.GLFW_MOD_CONTROL) != 0
+		if (keyCode == Keys.SEARCH && event.hasControlDown()
 				&& searchField != null && !editingHud) {
 			setFocused(searchField);
 			return true;
@@ -197,63 +233,115 @@ public final class NoirMenuScreen extends Screen {
 
 		return false;
 	}
-
+//#else
 	@Override
-	public boolean mouseClicked(double mouseX, double mouseY, int button) {
-		if (button == 0) {
-			for (int index = hits.size() - 1; index >= 0; index--) {
-				Hit hit = hits.get(index);
+	public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+		if (keyCode == Keys.MENU) {
+			NoirClient.consumeOpenKey();
+			onClose();
+			return true;
+		}
 
-				if (mouseX >= hit.x1 && mouseX <= hit.x2 && mouseY >= hit.y1 && mouseY <= hit.y2) {
-					if (searchField != null) {
-						searchField.setFocused(false);
-						setFocused((Element) null);
-					}
+		if (super.keyPressed(keyCode, scanCode, modifiers)) {
+			return true;
+		}
 
-					hit.action.run();
-					return true;
+		if (keyCode == Keys.SEARCH && (modifiers & Keys.MOD_CONTROL) != 0
+				&& searchField != null && !editingHud) {
+			setFocused(searchField);
+			return true;
+		}
+
+		return false;
+	}
+//#endif
+
+	private boolean handleClick(double mouseX, double mouseY, int button) {
+		if (button != 0) {
+			return false;
+		}
+
+		for (int index = hits.size() - 1; index >= 0; index--) {
+			Hit hit = hits.get(index);
+
+			if (mouseX >= hit.x1 && mouseX <= hit.x2 && mouseY >= hit.y1 && mouseY <= hit.y2) {
+				if (searchField != null) {
+					setFocused((GuiEventListener) null);
 				}
-			}
 
-			if (editingHud) {
-				String key = elementAt(mouseX, mouseY);
-
-				if (key != null) {
-					int[] bounds = HudManager.bounds(client, key);
-					dragKey = key;
-					dragOffsetX = (int) Math.round(mouseX) - bounds[0];
-					dragOffsetY = (int) Math.round(mouseY) - bounds[1];
-					return true;
-				}
-
+				hit.action.run();
 				return true;
 			}
 		}
 
-		return super.mouseClicked(mouseX, mouseY, button);
+		if (editingHud) {
+			String key = elementAt(mouseX, mouseY);
+
+			if (key != null) {
+				int[] bounds = HudManager.bounds(minecraft, key);
+				dragKey = key;
+				dragOffsetX = (int) Math.round(mouseX) - bounds[0];
+				dragOffsetY = (int) Math.round(mouseY) - bounds[1];
+			}
+
+			return true;
+		}
+
+		return false;
 	}
 
-	@Override
-	public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
+	private boolean handleDrag(double mouseX, double mouseY, int button) {
 		if (editingHud && dragKey != null && button == 0) {
 			moveElement(dragKey, mouseX, mouseY);
 			return true;
 		}
 
-		return super.mouseDragged(mouseX, mouseY, button, deltaX, deltaY);
+		return false;
 	}
 
-	@Override
-	public boolean mouseReleased(double mouseX, double mouseY, int button) {
+	private boolean handleRelease(double mouseX, double mouseY, int button) {
 		if (editingHud && dragKey != null && button == 0) {
 			dragKey = null;
 			saveConfig();
 			return true;
 		}
 
-		return super.mouseReleased(mouseX, mouseY, button);
+		return false;
 	}
 
+//#if MC >= 12109
+	@Override
+	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+		return handleClick(event.x(), event.y(), event.button()) || super.mouseClicked(event, doubleClick);
+	}
+
+	@Override
+	public boolean mouseDragged(MouseButtonEvent event, double deltaX, double deltaY) {
+		return handleDrag(event.x(), event.y(), event.button()) || super.mouseDragged(event, deltaX, deltaY);
+	}
+
+	@Override
+	public boolean mouseReleased(MouseButtonEvent event) {
+		return handleRelease(event.x(), event.y(), event.button()) || super.mouseReleased(event);
+	}
+//#else
+	@Override
+	public boolean mouseClicked(double mouseX, double mouseY, int button) {
+		return handleClick(mouseX, mouseY, button) || super.mouseClicked(mouseX, mouseY, button);
+	}
+
+	@Override
+	public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
+		return handleDrag(mouseX, mouseY, button) || super.mouseDragged(mouseX, mouseY, button, deltaX, deltaY);
+	}
+
+	@Override
+	public boolean mouseReleased(double mouseX, double mouseY, int button) {
+		return handleRelease(mouseX, mouseY, button) || super.mouseReleased(mouseX, mouseY, button);
+	}
+//#endif
+
+//#if MC >= 12002
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
 		if (!editingHud && mouseX >= contentLeft && mouseX <= contentRight
@@ -264,11 +352,23 @@ public final class NoirMenuScreen extends Screen {
 
 		return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
 	}
+//#else
+	@Override
+	public boolean mouseScrolled(double mouseX, double mouseY, double amount) {
+		if (!editingHud && mouseX >= contentLeft && mouseX <= contentRight
+				&& mouseY >= contentTop && mouseY <= contentBottom) {
+			scroll = Math.max(0.0D, scroll - amount * 24.0D);
+			return true;
+		}
+
+		return super.mouseScrolled(mouseX, mouseY, amount);
+	}
+//#endif
 
 	@Override
-	public void close() {
+	public void onClose() {
 		saveConfig();
-		super.close();
+		super.onClose();
 	}
 
 	private void saveConfig() {
@@ -280,7 +380,7 @@ public final class NoirMenuScreen extends Screen {
 	}
 
 	private void moveElement(String key, double mouseX, double mouseY) {
-		int[] bounds = HudManager.bounds(client, key);
+		int[] bounds = HudManager.bounds(minecraft, key);
 		int x = (int) Math.round(mouseX) - dragOffsetX;
 		int y = (int) Math.round(mouseY) - dragOffsetY;
 		int snap = 8;
@@ -315,7 +415,7 @@ public final class NoirMenuScreen extends Screen {
 	private String elementAt(double mouseX, double mouseY) {
 		for (int index = HudManager.KEYS.length - 1; index >= 0; index--) {
 			String key = HudManager.KEYS[index];
-			int[] bounds = HudManager.bounds(client, key);
+			int[] bounds = HudManager.bounds(minecraft, key);
 
 			if (mouseX >= bounds[0] && mouseX <= bounds[0] + bounds[2]
 					&& mouseY >= bounds[1] && mouseY <= bounds[1] + bounds[3]) {
@@ -330,9 +430,47 @@ public final class NoirMenuScreen extends Screen {
 	// Rendering
 	// ------------------------------------------------------------------
 
+//#if MC >= 260400
 	@Override
-	public void render(DrawContext context, int mouseX, int mouseY, float deltaTicks) {
+	public void extractRenderState(GuiGraphicsExtractor context) {
+		extractBackground(context);
+		renderScreen(new Gfx(context), context.mouseX(), context.mouseY(), 0.0F);
+	}
+//#elseif MC >= 260000
+	@Override
+	public void extractRenderState(GuiGraphicsExtractor context, int mouseX, int mouseY, float deltaTicks) {
+		extractBackground(context, mouseX, mouseY, deltaTicks);
+		renderScreen(new Gfx(context), mouseX, mouseY, deltaTicks);
+	}
+//#elseif MC >= 12002
+	@Override
+	public void render(GuiGraphics context, int mouseX, int mouseY, float deltaTicks) {
 		renderBackground(context, mouseX, mouseY, deltaTicks);
+		renderScreen(new Gfx(context), mouseX, mouseY, deltaTicks);
+	}
+//#elseif MC >= 12000
+	@Override
+	public void render(GuiGraphics context, int mouseX, int mouseY, float deltaTicks) {
+		renderBackground(context);
+		renderScreen(new Gfx(context), mouseX, mouseY, deltaTicks);
+	}
+//#elseif MC >= 11600
+	@Override
+	public void render(PoseStack context, int mouseX, int mouseY, float deltaTicks) {
+		renderScreen(new Gfx(context), mouseX, mouseY, deltaTicks);
+	}
+//#else
+	@Override
+	public void render(int mouseX, int mouseY, float deltaTicks) {
+		renderScreen(new Gfx(null), mouseX, mouseY, deltaTicks);
+	}
+//#endif
+
+	private void renderScreen(Gfx g, int mouseX, int mouseY, float deltaTicks) {
+//#if MC < 12000
+		// Old versions have no blurred in-game background for screens, so darken the game view here.
+		g.rect(0, 0, width, height, 0xB0101010);
+//#endif
 		hits.clear();
 
 		NoirConfig config = NoirClient.config();
@@ -346,9 +484,9 @@ public final class NoirMenuScreen extends Screen {
 		}
 
 		if (editingHud) {
-			renderEditor(context, config, mouseX, mouseY);
+			renderEditor(g, config, mouseX, mouseY);
 		} else {
-			renderMenu(context, config, mouseX, mouseY, deltaTicks);
+			renderMenu(g, config, mouseX, mouseY, deltaTicks);
 		}
 	}
 
@@ -373,7 +511,7 @@ public final class NoirMenuScreen extends Screen {
 		return new int[] { contentRight - boxWidth, panel[1] + 14, boxWidth };
 	}
 
-	private void renderMenu(DrawContext context, NoirConfig config, int mouseX, int mouseY, float deltaTicks) {
+	private void renderMenu(Gfx g, NoirConfig config, int mouseX, int mouseY, float deltaTicks) {
 		int[] panel = panelBounds();
 		int panelX = panel[0];
 		int panelY = panel[1];
@@ -381,15 +519,15 @@ public final class NoirMenuScreen extends Screen {
 		int panelHeight = panel[3];
 		int sidebar = sidebarWidth(panelWidth);
 
-		context.fill(panelX, panelY, panelX + panelWidth, panelY + panelHeight, PANEL_BG);
-		HudManager.outline(context, panelX, panelY, panelWidth, panelHeight, BORDER);
-		context.fill(panelX + 1, panelY + 1, panelX + sidebar, panelY + panelHeight - 1, SIDEBAR_BG);
-		context.fill(panelX + sidebar, panelY + 1, panelX + sidebar + 1, panelY + panelHeight - 1, BORDER);
-		context.fill(panelX, panelY, panelX + panelWidth, panelY + 2, ACCENT);
+		g.rect(panelX, panelY, panelX + panelWidth, panelY + panelHeight, PANEL_BG);
+		HudManager.outline(g, panelX, panelY, panelWidth, panelHeight, BORDER);
+		g.rect(panelX + 1, panelY + 1, panelX + sidebar, panelY + panelHeight - 1, SIDEBAR_BG);
+		g.rect(panelX + sidebar, panelY + 1, panelX + sidebar + 1, panelY + panelHeight - 1, BORDER);
+		g.rect(panelX, panelY, panelX + panelWidth, panelY + 2, ACCENT);
 
 		// Sidebar header.
-		context.drawTextWithShadow(textRenderer, "\u00a7d\u00a7lNOIR \u00a7f\u00a7lCLIENT", panelX + 12, panelY + 14, TEXT);
-		context.drawTextWithShadow(textRenderer, "\u00a78v" + modVersion() + "  \u00a77Fabric", panelX + 12, panelY + 28, MUTED);
+		g.text("\u00a7d\u00a7lNOIR \u00a7f\u00a7lCLIENT", panelX + 12, panelY + 14, TEXT);
+		g.text("\u00a78v" + modVersion() + "  \u00a77Fabric", panelX + 12, panelY + 28, MUTED);
 
 		// Categories.
 		boolean compact = panelHeight < 360;
@@ -406,19 +544,17 @@ public final class NoirMenuScreen extends Screen {
 			boolean hovered = mouseX >= x1 && mouseX <= x2 && mouseY >= y1 && mouseY <= y2;
 
 			if (selected) {
-				context.fill(x1, y1, x2, y2, ROW_ACTIVE);
-				context.fill(x1, y1, x1 + 3, y2, ACCENT);
+				g.rect(x1, y1, x2, y2, ROW_ACTIVE);
+				g.rect(x1, y1, x1 + 3, y2, ACCENT);
 			} else if (hovered) {
-				context.fill(x1, y1, x2, y2, CARD_BG);
+				g.rect(x1, y1, x2, y2, CARD_BG);
 			}
 
 			int glyphX = x1 + 8;
 			int glyphY = y1 + (categoryHeight - 16) / 2;
-			context.fill(glyphX, glyphY, glyphX + 16, glyphY + 16, selected ? ACCENT : 0xFF222236);
-			context.drawCenteredTextWithShadow(textRenderer, Text.literal(item.glyph), glyphX + 8, glyphY + 4,
-					selected ? DARK_TEXT : MUTED);
-			context.drawTextWithShadow(textRenderer, item.label, x1 + 30, y1 + (categoryHeight - 8) / 2,
-					selected ? TEXT : MUTED);
+			g.rect(glyphX, glyphY, glyphX + 16, glyphY + 16, selected ? ACCENT : 0xFF222236);
+			g.centered(item.glyph, glyphX + 8, glyphY + 4, selected ? DARK_TEXT : MUTED);
+			g.text(item.label, x1 + 30, y1 + (categoryHeight - 8) / 2, selected ? TEXT : MUTED);
 
 			int hitX1 = x1;
 			int hitY1 = y1;
@@ -435,10 +571,10 @@ public final class NoirMenuScreen extends Screen {
 		// Sidebar key hints (hidden on short screens).
 		if (panelHeight >= 340) {
 			int hintY = panelY + panelHeight - 62;
-			context.fill(panelX + 12, hintY - 8, panelX + sidebar - 12, hintY - 7, BORDER);
-			keyHint(context, panelX + 12, hintY, "R-SHIFT", "Menu");
-			keyHint(context, panelX + 12, hintY + 18, "K", "Cycle preset");
-			keyHint(context, panelX + 12, hintY + 36, "C", "Hold to zoom");
+			g.rect(panelX + 12, hintY - 8, panelX + sidebar - 12, hintY - 7, BORDER);
+			keyHint(g, panelX + 12, hintY, "R-SHIFT", "Menu");
+			keyHint(g, panelX + 12, hintY + 18, "K", "Cycle preset");
+			keyHint(g, panelX + 12, hintY + 36, "C", "Hold to zoom");
 		}
 
 		// Content header.
@@ -446,20 +582,22 @@ public final class NoirMenuScreen extends Screen {
 		int contentRightEdge = panelX + panelWidth - 16;
 		int contentWidth = contentRightEdge - contentX;
 		String title = category.label;
-		context.drawTextWithShadow(textRenderer, "\u00a7l" + title, contentX, panelY + 16, TEXT);
-		int[] search = searchLayout();
-		int searchHolderX = search[0];
-		int searchY = search[1];
-		int searchWidth = search[2];
-		context.fill(searchHolderX, searchY, searchHolderX + searchWidth, searchY + 24, 0xFF0E0E18);
-		HudManager.outline(context, searchHolderX, searchY, searchWidth, 24,
+		g.text("\u00a7l" + title, contentX, panelY + 16, TEXT);
+		int[] searchLayout = searchLayout();
+		int searchHolderX = searchLayout[0];
+		int searchY = searchLayout[1];
+		int searchWidth = searchLayout[2];
+		g.rect(searchHolderX, searchY, searchHolderX + searchWidth, searchY + 24, 0xFF0E0E18);
+		HudManager.outline(g, searchHolderX, searchY, searchWidth, 24,
 				searchField != null && searchField.isFocused() ? ACCENT : BORDER);
 
 		if (searchField != null) {
+//#if MC >= 11903
 			searchField.setX(searchHolderX + 6);
 			searchField.setY(searchY + 3);
 			searchField.setWidth(Math.max(60, searchWidth - 12));
-			searchField.render(context, mouseX, mouseY, deltaTicks);
+//#endif
+			g.editBox(searchField, mouseX, mouseY, deltaTicks);
 		}
 
 		// Visible module list.
@@ -472,11 +610,11 @@ public final class NoirMenuScreen extends Screen {
 		}
 
 		String count = visible.size() + (visible.size() == 1 ? " module" : " modules");
-		int countWidth = textRenderer.getWidth(count);
-		int titleRight = contentX + textRenderer.getWidth(title) + 10;
+		int countWidth = font.width(count);
+		int titleRight = contentX + font.width(title) + 10;
 
 		if (searchHolderX - countWidth - 10 > titleRight) {
-			context.drawTextWithShadow(textRenderer, count, searchHolderX - countWidth - 10, panelY + 22, MUTED);
+			g.text(count, searchHolderX - countWidth - 10, panelY + 22, MUTED);
 		}
 
 		contentLeft = contentX;
@@ -495,41 +633,39 @@ public final class NoirMenuScreen extends Screen {
 		scroll = Math.max(0.0D, Math.min(scroll, maxScroll));
 
 		if (visible.isEmpty()) {
-			context.drawCenteredTextWithShadow(textRenderer, Text.literal("No modules match your search."),
-					contentX + contentWidth / 2, contentTop + 24, MUTED);
+			g.centered("No modules match your search.", contentX + contentWidth / 2, contentTop + 24, MUTED);
 		} else {
-			context.enableScissor(contentX, contentTop, contentRight, contentBottom);
+			g.scissorOn(contentX, contentTop, contentRight, contentBottom);
 			int y = contentTop + 2 - (int) scroll;
 
 			for (Module module : visible) {
 				int rowHeight = moduleHeight(module);
 
 				if (y + rowHeight >= contentTop - 4 && y <= contentBottom + 4) {
-					renderModule(context, config, module, contentX, contentRight, y, rowHeight, mouseX, mouseY);
+					renderModule(g, config, module, contentX, contentRight, y, rowHeight, mouseX, mouseY);
 				}
 
 				y += rowHeight + gap;
 			}
 
-			context.disableScissor();
+			g.scissorOff();
 		}
 
 		// Scrollbar.
 		if (maxScroll > 0) {
 			int barX = panelX + panelWidth - 12;
 			int trackHeight = viewHeight;
-			context.fill(barX, contentTop, barX + 4, contentBottom, 0xFF12121C);
+			g.rect(barX, contentTop, barX + 4, contentBottom, 0xFF12121C);
 			int thumbHeight = Math.max(24, (int) ((long) trackHeight * viewHeight / Math.max(1, totalHeight - gap)));
 			int thumbY = contentTop + (int) ((long) (trackHeight - thumbHeight) * scroll / maxScroll);
-			context.fill(barX, thumbY, barX + 4, thumbY + thumbHeight, ACCENT);
+			g.rect(barX, thumbY, barX + 4, thumbY + thumbHeight, ACCENT);
 		}
 
 		// Footer.
 		String footer = contentWidth >= 300
 				? "\u00a77Right Shift or Esc closes the menu   \u00a78|   \u00a77K cycles the FPS preset"
 				: "\u00a77Esc closes   \u00a78|   \u00a77K preset";
-		context.drawTextWithShadow(textRenderer, trim(footer, contentWidth), contentX,
-				panelY + panelHeight - 19, MUTED);
+		g.text(trim(footer, contentWidth), contentX, panelY + panelHeight - 19, MUTED);
 	}
 
 	private int moduleHeight(Module module) {
@@ -552,26 +688,25 @@ public final class NoirMenuScreen extends Screen {
 				|| module.category.label.toLowerCase(Locale.ROOT).contains(query);
 	}
 
-	private void renderModule(DrawContext context, NoirConfig config, Module module, int x1, int x2, int y,
+	private void renderModule(Gfx g, NoirConfig config, Module module, int x1, int x2, int y,
 			int rowHeight, int mouseX, int mouseY) {
 		boolean inView = mouseY >= contentTop && mouseY <= contentBottom;
 		boolean hovered = inView && mouseX >= x1 && mouseX <= x2 && mouseY >= y && mouseY <= y + rowHeight;
-		context.fill(x1, y, x2, y + rowHeight, hovered ? CARD_HOVER : CARD_BG);
-		HudManager.outline(context, x1, y, x2 - x1, rowHeight, hovered ? 0xFF3A3A58 : BORDER);
-		context.fill(x1, y, x1 + 2, y + rowHeight, hovered ? ACCENT : 0xFF2E2E46);
+		g.rect(x1, y, x2, y + rowHeight, hovered ? CARD_HOVER : CARD_BG);
+		HudManager.outline(g, x1, y, x2 - x1, rowHeight, hovered ? 0xFF3A3A58 : BORDER);
+		g.rect(x1, y, x1 + 2, y + rowHeight, hovered ? ACCENT : 0xFF2E2E46);
 
-		context.drawTextWithShadow(textRenderer, "\u00a7l" + module.name, x1 + 14, y + 10, TEXT);
+		g.text("\u00a7l" + module.name, x1 + 14, y + 10, TEXT);
 		int textWidth = Math.max(40, x2 - x1 - 130);
-		context.drawTextWithShadow(textRenderer, "\u00a77" + trim(module.description, textWidth),
-				x1 + 14, y + 24, MUTED);
+		g.text("\u00a77" + trim(module.description, textWidth), x1 + 14, y + 24, MUTED);
 
 		if (module.keybind != null) {
-			int chipWidth = textRenderer.getWidth(module.keybind) + 12;
+			int chipWidth = font.width(module.keybind) + 12;
 			int chipX = x2 - 14 - chipWidth;
 			int chipY = y + 9;
-			context.fill(chipX, chipY, chipX + chipWidth, chipY + 14, 0xFF222236);
-			HudManager.outline(context, chipX, chipY, chipWidth, 14, 0xFF3A3A58);
-			context.drawTextWithShadow(textRenderer, "\u00a7d" + module.keybind, chipX + 6, chipY + 3, TEXT);
+			g.rect(chipX, chipY, chipX + chipWidth, chipY + 14, 0xFF222236);
+			HudManager.outline(g, chipX, chipY, chipWidth, 14, 0xFF3A3A58);
+			g.text("\u00a7d" + module.keybind, chipX + 6, chipY + 3, TEXT);
 		}
 
 		if (module.presets) {
@@ -593,12 +728,11 @@ public final class NoirMenuScreen extends Screen {
 				boolean buttonHovered = inView && mouseX >= bx1 && mouseX <= bx2
 						&& mouseY >= buttonY && mouseY <= buttonY + buttonHeight;
 
-				context.fill(bx1, buttonY, bx2, buttonY + buttonHeight,
+				g.rect(bx1, buttonY, bx2, buttonY + buttonHeight,
 						selected ? ACCENT : (buttonHovered ? 0xFF2A2A44 : 0xFF1E1E30));
-				HudManager.outline(context, bx1, buttonY, buttonWidth, buttonHeight,
+				HudManager.outline(g, bx1, buttonY, buttonWidth, buttonHeight,
 						selected ? ACCENT : (buttonHovered ? ACCENT_HOVER : BORDER));
-				context.drawCenteredTextWithShadow(textRenderer, Text.literal(preset.label()),
-						(bx1 + bx2) / 2, buttonY + 9, selected ? DARK_TEXT : TEXT);
+				g.centered(preset.label(), (bx1 + bx2) / 2, buttonY + 9, selected ? DARK_TEXT : TEXT);
 
 				addHit(bx1, buttonY, bx2, buttonY + buttonHeight, () -> NoirClient.selectPreset(preset));
 			}
@@ -613,10 +747,9 @@ public final class NoirMenuScreen extends Screen {
 			int by1 = y + (rowHeight - 22) / 2;
 			int by2 = by1 + 22;
 			boolean buttonHovered = inView && mouseX >= bx1 && mouseX <= bx2 && mouseY >= by1 && mouseY <= by2;
-			context.fill(bx1, by1, bx2, by2, buttonHovered ? ACCENT : 0xFF222236);
-			HudManager.outline(context, bx1, by1, buttonWidth, 22, buttonHovered ? ACCENT : 0xFF3A3A58);
-			context.drawCenteredTextWithShadow(textRenderer, Text.literal("Open"), (bx1 + bx2) / 2, by1 + 7,
-					buttonHovered ? DARK_TEXT : ACCENT);
+			g.rect(bx1, by1, bx2, by2, buttonHovered ? ACCENT : 0xFF222236);
+			HudManager.outline(g, bx1, by1, buttonWidth, 22, buttonHovered ? ACCENT : 0xFF3A3A58);
+			g.centered("Open", (bx1 + bx2) / 2, by1 + 7, buttonHovered ? DARK_TEXT : ACCENT);
 			addHit(x1, y, bx2, y + rowHeight, this::openHudEditor);
 			return;
 		}
@@ -627,12 +760,11 @@ public final class NoirMenuScreen extends Screen {
 		int toggleHeight = 18;
 		int tx1 = x2 - 14 - toggleWidth;
 		int ty1 = y + (rowHeight - toggleHeight) / 2;
-		context.fill(tx1, ty1, tx1 + toggleWidth, ty1 + toggleHeight, on ? ACCENT : 0xFF26263A);
-		HudManager.outline(context, tx1, ty1, toggleWidth, toggleHeight, on ? ACCENT : 0xFF3A3A58);
+		g.rect(tx1, ty1, tx1 + toggleWidth, ty1 + toggleHeight, on ? ACCENT : 0xFF26263A);
+		HudManager.outline(g, tx1, ty1, toggleWidth, toggleHeight, on ? ACCENT : 0xFF3A3A58);
 		int knobX = on ? tx1 + toggleWidth - 15 : tx1 + 2;
-		context.fill(knobX, ty1 + 2, knobX + 13, ty1 + toggleHeight - 2, on ? 0xFF1A1020 : 0xFF9CA3AF);
-		context.drawTextWithShadow(textRenderer, on ? "ON" : "OFF", on ? tx1 + 6 : tx1 + 19, ty1 + 5,
-				on ? DARK_TEXT : 0xFFD1D5DB);
+		g.rect(knobX, ty1 + 2, knobX + 13, ty1 + toggleHeight - 2, on ? 0xFF1A1020 : 0xFF9CA3AF);
+		g.text(on ? "ON" : "OFF", on ? tx1 + 6 : tx1 + 19, ty1 + 5, on ? DARK_TEXT : 0xFFD1D5DB);
 
 		Module target = module;
 		boolean next = !on;
@@ -641,7 +773,7 @@ public final class NoirMenuScreen extends Screen {
 				target.setter.accept(next);
 
 				if (searchField != null && target.hudEditor) {
-					searchField.setFocused(false);
+					setFocused((GuiEventListener) null);
 				}
 			}
 
@@ -663,7 +795,7 @@ public final class NoirMenuScreen extends Screen {
 		dragKey = null;
 
 		if (searchField != null) {
-			searchField.setFocused(false);
+			setFocused((GuiEventListener) null);
 			searchField.setVisible(false);
 		}
 	}
@@ -679,11 +811,11 @@ public final class NoirMenuScreen extends Screen {
 		saveConfig();
 	}
 
-	private void renderEditor(DrawContext context, NoirConfig config, int mouseX, int mouseY) {
-		context.fill(0, 0, width, height, 0x55000000);
+	private void renderEditor(Gfx g, NoirConfig config, int mouseX, int mouseY) {
+		g.rect(0, 0, width, height, 0x55000000);
 
 		// Element labels and outlines, then the text/element content on top is drawn by HudManager.
-		int titleWidth = textRenderer.getWidth("HUD EDITOR");
+		int titleWidth = font.width("HUD EDITOR");
 		int compactWidth = 14 + titleWidth + 12 + 88 + 6 + 58 + 10;
 		int maxBarWidth = Math.min(660, width - 24);
 		// Keep the top-left free for the HUD elements, then put the bar on the right.
@@ -692,21 +824,21 @@ public final class NoirMenuScreen extends Screen {
 		int barX = Math.max(12, width - barWidth - 12);
 		int barY = 12;
 		int barHeight = 40;
-		context.fill(barX, barY, barX + barWidth, barY + barHeight, PANEL_BG);
-		HudManager.outline(context, barX, barY, barWidth, barHeight, BORDER);
-		context.fill(barX, barY, barX + barWidth, barY + 2, ACCENT);
-		context.drawTextWithShadow(textRenderer, "\u00a7d\u00a7lHUD EDITOR", barX + 14, barY + 16, TEXT);
+		g.rect(barX, barY, barX + barWidth, barY + barHeight, PANEL_BG);
+		HudManager.outline(g, barX, barY, barWidth, barHeight, BORDER);
+		g.rect(barX, barY, barX + barWidth, barY + 2, ACCENT);
+		g.text("\u00a7d\u00a7lHUD EDITOR", barX + 14, barY + 16, TEXT);
 
 		int doneWidth = 58;
 		int doneX = barX + barWidth - doneWidth - 10;
 		int buttonY = barY + 8;
 		int buttonHeight = 24;
-		drawEditorButton(context, "Done", doneX, buttonY, doneWidth, buttonHeight, true, mouseX, mouseY);
+		drawEditorButton(g, "Done", doneX, buttonY, doneWidth, buttonHeight, true, mouseX, mouseY);
 		hits.add(new Hit(doneX, buttonY, doneX + doneWidth, buttonY + buttonHeight, this::closeHudEditor));
 
 		int resetWidth = 88;
 		int resetX = doneX - resetWidth - 8;
-		drawEditorButton(context, "Reset layout", resetX, buttonY, resetWidth, buttonHeight, false, mouseX, mouseY);
+		drawEditorButton(g, "Reset layout", resetX, buttonY, resetWidth, buttonHeight, false, mouseX, mouseY);
 		hits.add(new Hit(resetX, buttonY, resetX + resetWidth, buttonY + buttonHeight, () -> {
 			config.resetLayout();
 			saveConfig();
@@ -716,48 +848,51 @@ public final class NoirMenuScreen extends Screen {
 		int hintX = barX + 128;
 		int hintSpace = resetX - hintX - 10;
 
-		if (textRenderer.getWidth(hint) <= hintSpace) {
-			context.drawTextWithShadow(textRenderer, "\u00a77" + hint, hintX, barY + 16, MUTED);
+		if (font.width(hint) <= hintSpace) {
+			g.text("\u00a77" + hint, hintX, barY + 16, MUTED);
 		}
 
 		// Draw the HUD in editor mode (all elements, with outlines and name badges).
-		HudManager.render(context, client, true, mouseX, mouseY);
+		HudManager.render(g.raw(), minecraft, true, mouseX, mouseY);
 
 		String bottom = "\u00a77Drag to move   \u00a78|   \u00a77Snaps to screen edges   \u00a78|   "
 				+ "\u00a77Right Shift or Esc closes";
-		int bottomWidth = textRenderer.getWidth(bottom) + 24;
+		int bottomWidth = font.width(bottom) + 24;
 		int bottomX = Math.max(2, (width - bottomWidth) / 2);
 		int bottomY = height - 32;
-		context.fill(bottomX, bottomY, bottomX + bottomWidth, bottomY + 22, 0xDD0B0B14);
-		HudManager.outline(context, bottomX, bottomY, bottomWidth, 22, BORDER);
-		context.drawTextWithShadow(textRenderer, bottom, bottomX + 12, bottomY + 7, MUTED);
+		g.rect(bottomX, bottomY, bottomX + bottomWidth, bottomY + 22, 0xDD0B0B14);
+		HudManager.outline(g, bottomX, bottomY, bottomWidth, 22, BORDER);
+		g.text(bottom, bottomX + 12, bottomY + 7, MUTED);
 	}
 
-	private void drawEditorButton(DrawContext context, String label, int x, int y, int buttonWidth, int buttonHeight,
+	private void drawEditorButton(Gfx g, String label, int x, int y, int buttonWidth, int buttonHeight,
 			boolean primary, int mouseX, int mouseY) {
 		boolean hovered = mouseX >= x && mouseX <= x + buttonWidth && mouseY >= y && mouseY <= y + buttonHeight;
 		int fill = primary ? (hovered ? ACCENT_HOVER : ACCENT) : (hovered ? 0xFF2A2A44 : 0xFF1E1E30);
-		context.fill(x, y, x + buttonWidth, y + buttonHeight, fill);
-		HudManager.outline(context, x, y, buttonWidth, buttonHeight,
+		g.rect(x, y, x + buttonWidth, y + buttonHeight, fill);
+		HudManager.outline(g, x, y, buttonWidth, buttonHeight,
 				primary ? ACCENT : (hovered ? ACCENT_HOVER : BORDER));
-		context.drawCenteredTextWithShadow(textRenderer, Text.literal(label), x + buttonWidth / 2, y + 8,
-				primary ? DARK_TEXT : TEXT);
+		g.centered(label, x + buttonWidth / 2, y + 8, primary ? DARK_TEXT : TEXT);
 	}
 
-	private void keyHint(DrawContext context, int x, int y, String key, String label) {
-		int chipWidth = textRenderer.getWidth(key) + 10;
-		context.fill(x, y, x + chipWidth, y + 13, 0xFF1E1E30);
-		HudManager.outline(context, x, y, chipWidth, 13, 0xFF3A3A58);
-		context.drawTextWithShadow(textRenderer, "\u00a7d" + key, x + 5, y + 3, TEXT);
-		context.drawTextWithShadow(textRenderer, "\u00a78" + label, x + chipWidth + 6, y + 3, MUTED);
+	private void keyHint(Gfx g, int x, int y, String key, String label) {
+		int chipWidth = font.width(key) + 10;
+		g.rect(x, y, x + chipWidth, y + 13, 0xFF1E1E30);
+		HudManager.outline(g, x, y, chipWidth, 13, 0xFF3A3A58);
+		g.text("\u00a7d" + key, x + 5, y + 3, TEXT);
+		g.text("\u00a78" + label, x + chipWidth + 6, y + 3, MUTED);
 	}
 
 	private String trim(String text, int maxWidth) {
-		if (textRenderer.getWidth(text) <= maxWidth) {
+		if (font.width(text) <= maxWidth) {
 			return text;
 		}
 
-		String cut = textRenderer.trimToWidth(text, Math.max(8, maxWidth - 8));
+//#if MC >= 11600
+		String cut = font.plainSubstrByWidth(text, Math.max(8, maxWidth - 8));
+//#else
+		String cut = font.substrByWidth(text, Math.max(8, maxWidth - 8));
+//#endif
 		return cut + "...";
 	}
 

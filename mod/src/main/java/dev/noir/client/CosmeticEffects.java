@@ -1,11 +1,16 @@
 package dev.noir.client;
 
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.network.ClientPlayerEntity;
-import net.minecraft.client.world.ClientWorld;
-import net.minecraft.particle.DustParticleEffect;
-import net.minecraft.particle.ParticleEffect;
-import net.minecraft.particle.ParticleTypes;
+//#if MC >= 11700 && MC < 11903
+import com.mojang.math.Vector3f;
+//#elseif MC >= 11903 && MC < 12102
+import org.joml.Vector3f;
+//#endif
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.world.level.Level;
 
 /**
  * Spawns a small number of client-side particles around the local player.
@@ -16,36 +21,45 @@ public final class CosmeticEffects {
 	private CosmeticEffects() {
 	}
 
-	public static void tick(MinecraftClient client, int age) {
-		ClientPlayerEntity player = client.player;
-		ClientWorld world = client.world;
+	public static void tick(Minecraft client, int age) {
+		LocalPlayer player = client.player;
+		Level world = client.level;
 
 		if (player == null || world == null || !CosmeticState.isActive()) {
 			return;
 		}
 
+//#if MC >= 11500
 		double x = player.getX();
 		double y = player.getY();
 		double z = player.getZ();
-		double yaw = Math.toRadians(player.getBodyYaw());
+//#else
+		double x = player.x;
+		double y = player.y;
+		double z = player.z;
+//#endif
+		double yaw = Math.toRadians(player.yBodyRot);
 		// Yaw 0 faces +Z (south). These vectors keep the effects aligned with the body.
 		double rightX = -Math.cos(yaw);
 		double rightZ = -Math.sin(yaw);
 		double forwardX = -Math.sin(yaw);
 		double forwardZ = Math.cos(yaw);
+		float height = player.getBbHeight();
 
-		switch (CosmeticState.style()) {
-			case "halo" -> halo(world, x, y, z, player.getHeight(), age);
-			case "crown" -> crown(world, x, y, z, player.getHeight(), rightX, rightZ, forwardX, forwardZ, age);
-			case "wings" -> wings(world, x, y, z, rightX, rightZ, forwardX, forwardZ, age);
-			case "aura" -> aura(world, x, y, z, age);
-			default -> {
-				// Unknown styles are ignored by CosmeticState.
-			}
+		String style = CosmeticState.style();
+
+		if ("halo".equals(style)) {
+			halo(world, x, y, z, height, age);
+		} else if ("crown".equals(style)) {
+			crown(world, x, y, z, height, rightX, rightZ, forwardX, forwardZ, age);
+		} else if ("wings".equals(style)) {
+			wings(world, x, y, z, rightX, rightZ, forwardX, forwardZ, age);
+		} else if ("aura".equals(style)) {
+			aura(world, x, y, z, age);
 		}
 	}
 
-	private static void halo(ClientWorld world, double x, double y, double z, float height, int age) {
+	private static void halo(Level world, double x, double y, double z, float height, int age) {
 		double ringY = y + height + 0.38D + Math.sin(age * 0.08D) * 0.03D;
 		double spin = age * 0.16D;
 
@@ -68,7 +82,7 @@ public final class CosmeticEffects {
 		}
 	}
 
-	private static void crown(ClientWorld world, double x, double y, double z, float height,
+	private static void crown(Level world, double x, double y, double z, float height,
 			double rightX, double rightZ, double forwardX, double forwardZ, int age) {
 		double baseY = y + height + 0.10D + Math.sin(age * 0.05D) * 0.015D;
 		int phase = age & 7;
@@ -92,7 +106,7 @@ public final class CosmeticEffects {
 		}
 	}
 
-	private static void wings(ClientWorld world, double x, double y, double z,
+	private static void wings(Level world, double x, double y, double z,
 			double rightX, double rightZ, double forwardX, double forwardZ, int age) {
 		double flap = Math.sin(age * 0.22D);
 		int phase = age & 3;
@@ -121,7 +135,7 @@ public final class CosmeticEffects {
 		}
 	}
 
-	private static void aura(ClientWorld world, double x, double y, double z, int age) {
+	private static void aura(Level world, double x, double y, double z, int age) {
 		double ringRadius = 0.55D + Math.sin(age * 0.1D) * 0.05D;
 
 		for (int i = 0; i < 4; i++) {
@@ -143,12 +157,25 @@ public final class CosmeticEffects {
 		}
 	}
 
-	private static void spawnDust(ClientWorld world, int color, float scale,
+	private static void spawnDust(Level world, int color, float scale,
 			double x, double y, double z, double velocityX, double velocityY, double velocityZ) {
-		world.addParticle(new DustParticleEffect(color & 0xFFFFFF, scale), x, y, z, velocityX, velocityY, velocityZ);
+		int rgb = color & 0xFFFFFF;
+		float red = ((rgb >> 16) & 0xFF) / 255.0F;
+		float green = ((rgb >> 8) & 0xFF) / 255.0F;
+		float blue = (rgb & 0xFF) / 255.0F;
+//#if MC >= 12102
+		ParticleOptions dust = new DustParticleOptions(rgb, scale);
+//#elseif MC >= 11903
+		ParticleOptions dust = new DustParticleOptions(new Vector3f(red, green, blue), scale);
+//#elseif MC >= 11700
+		ParticleOptions dust = new DustParticleOptions(new Vector3f(red, green, blue), scale);
+//#else
+		ParticleOptions dust = new DustParticleOptions(red, green, blue, scale);
+//#endif
+		world.addParticle(dust, x, y, z, velocityX, velocityY, velocityZ);
 	}
 
-	private static void spawn(ClientWorld world, ParticleEffect effect,
+	private static void spawn(Level world, ParticleOptions effect,
 			double x, double y, double z, double velocityX, double velocityY, double velocityZ) {
 		world.addParticle(effect, x, y, z, velocityX, velocityY, velocityZ);
 	}

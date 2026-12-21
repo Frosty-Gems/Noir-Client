@@ -1,22 +1,44 @@
-# Noir Client mod (Fabric 1.21.4)
+# Noir Client mod (Fabric, Minecraft 1.14 to 26.4.1)
 
 Client-side Fabric mod with a full in-game menu, a drag-and-drop HUD editor,
 FPS presets, toggle sprint and sneak, zoom, fullbright, and particle cosmetics.
 
-The jar only loads on **Minecraft 1.21.4** (`minecraft ~1.21.4`, Java 21, Fabric API).
-The launcher installs it for 1.21.4 only. Other versions launch with the FPS mods only.
+The mod is built for **every Minecraft release that Fabric Loader supports**: 1.14 to 26.4.1
+(50 versions, Quilt loads Fabric mods too). One Java source tree in `src/main/java` uses
+`//#if MC >= N` switches; a task in `build.gradle` resolves them for each target, so the
+21 jars stay in step. `builds.txt` lists every build: target Minecraft version, numeric
+version code, Java release, remap flag, Fabric API version, the `minecraft` dependency
+range, and the game versions that use the jar.
+
+The launcher embeds all 21 jars (`launcher/assets/noir-mods/`) and installs the jar for the
+chosen Minecraft version. Snapshots, old alpha, old beta, Forge, NeoForge, and vanilla
+cannot load the mod (Fabric only).
 
 ## Build
 
-Loom 1.19.7 needs **Java 25 or newer to run Gradle**. The mod itself compiles with `--release 21`.
+Loom 1.20.2 needs **Java 25 or newer to run Gradle**. Each jar compiles with `--release`
+for the Java its game needs: 8 (1.14–1.16.5), 17 (1.17–1.20.4), 21 (1.20.5–1.21.11),
+and 25 (26.1+).
+
+- 1.14–1.21.11 are obfuscated: these builds use `net.fabricmc.fabric-loom-remap` with official
+  Mojang mappings (`loom.officialMojangMappings()`), and the mixin targets are remapped to
+  intermediary names.
+- 26.x ships unobfuscated: these builds use `net.fabricmc.fabric-loom` with no mappings line
+  and plain `implementation` dependencies.
 
 ```bash
 cd mod
 export JAVA_HOME=/path/to/jdk-25
-./gradlew build
+./gradlew build -Pbuild=1.21.4        # default target when -Pbuild is omitted
+./gradlew build -Pbuild=1.14.4        # any target from builds.txt
+ls build/libs/noir-client-0.3.0+mc*.jar
 ```
 
-The mod jar is `build/libs/noir-client-0.2.0.jar`. Put it in the Minecraft `mods/` folder together with Fabric API 0.119.4+1.21.4 and the mods the launcher installs.
+The jar is `build/libs/noir-client-0.3.0+mc<target>.jar`. Its `fabric.mod.json` carries the
+matching `minecraft` range (for example `>=1.14 <1.15` or `>=1.21.9 <26`), the minimum Java
+version, and the mixin compatibility level. Put it in the Minecraft `mods/` folder with
+Fabric API for that Minecraft version (exact versions in `builds.txt`) and the mods the
+launcher installs. After a change, copy the jars to `launcher/assets/noir-mods/`.
 
 ## Menu (`Right Shift`)
 
@@ -120,9 +142,22 @@ The launcher writes `config/noir-cosmetics.json` in the game directory:
 - Cosmetics are **client-side particles around your own player**. Other players do not see them, and no packets are sent to a server.
 - There are no capes, in line with the Mojang Usage Guidelines.
 
+## Version differences
+
+The menu, HUD editor, settings file, and modules are the same on every version. Small
+compatibility layers in the mod handle the game API changes:
+
+- **Drawing (`Gfx.java`):** `GuiComponent` (1.14–1.15.2), `PoseStack`/`MatrixStack` (1.16–1.19.4), `GuiGraphics` (1.20–1.21.11), and `GuiGraphicsExtractor` (26.x). Scissor uses GL calls on 1.14–1.15, `RenderSystem` on 1.16–1.19.2, and the game helper (`GuiComponent.enableScissor`) from 1.19.3.
+- **Screens (`NoirMenuScreen.java`):** `render` on 1.14–1.21.11, `extractRenderState` on 26.1–26.3 (mouse X/Y arguments) and 26.4 (mouse X/Y on the extractor). Input uses `keyPressed(int, int, int)` before 1.21.9 and `KeyEvent`/`MouseButtonEvent` from 1.21.9.
+- **HUD (`NoirClient.java`):** Fabric `HudRenderCallback` on 1.15–1.21.11 (one lambda argument on 1.15, two from 1.16) and `HudElementRegistry` on 26.x. Fabric API 1.14 has no HUD callback, so the 1.14 jar adds `HudMixin` at the end of `Gui.render`.
+- **Keys (`Keys.java`):** Minecraft 26.3 moved from GLFW numbers to SDL numbers for keys and mouse buttons; 1.14–1.21.11 and 26.1–26.2 use GLFW codes, 26.3+ uses `InputConstants` codes.
+- **Mixins:** `KeyBindingMixin` (toggle sneak) and `MouseMixin` (CPS) run everywhere; `MouseMixin` targets `onPress` before 1.21.9 and `onButton` from 1.21.9. `HudMixin` is only in the 1.14 build.
+- **FPS presets (`FpsPresets.java`):** direct `Options` fields on 1.14–1.18.2, `OptionInstance` from 1.19, `GraphicsStatus` on 1.16–1.21.10 (the `graphicsMode()` option), `GraphicsPreset` from 1.21.11 (the `graphicsPreset()` option), and `ParticleStatus` in its newer package from 1.21.2. The 1.21.11 graphics change is why 1.21.9–1.21.10 and 1.21.11 have separate builds.
+- **Particles (`CosmeticEffects.java`):** `DustParticleOptions` takes floats on 1.14–1.16.5, a Vector3f on 1.17–1.21.1, and a packed color on 1.21.2+.
+
 ## Notes
 
 - The big FPS gains come from the open-source mods the launcher installs (Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, plus Fabric API and Cloth Config), not from this mod alone.
-- The mod has two small client mixins: `KeyBindingMixin` makes the sneak key read as held while toggle sneak is on, and `MouseMixin` feeds the CPS counter. No packets are sent by either.
-- `HudRenderCallback` and the key binding helper are deprecated in Fabric API 1.21.4 but still work. They keep the mod small.
+- The client mixins are small: `KeyBindingMixin` makes the sneak key read as held while toggle sneak is on, `MouseMixin` feeds the CPS counter, and `HudMixin` (1.14 only) calls the HUD draw. No packets are sent by any of them.
+- `HudRenderCallback` and the key binding helper are deprecated in newer Fabric API versions but still work on 1.15–1.21.11. 26.x uses the current HUD element registry and key mapping helper. They keep the mod small.
 - Everything here is our own code. The menu idea follows common client-menu layouts (Feather and Mako were used as reading material only); no third-party code or assets were copied.

@@ -14,6 +14,7 @@ use crate::minecraft::{self, VersionEntry};
 use crate::mods::{self, InstalledMod, ModProfiles, ModSearchHit, ProjectVersion};
 use crate::server::{self, LocalServerConfig, LocalServerProcess, ServerSnapshot};
 use crate::skins::{self, Cape, SkinLibrary};
+use crate::starfield::Starfield;
 use image::RgbaImage;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Pos2, Rect,
@@ -30,9 +31,14 @@ use std::time::{Duration, Instant};
 
 const BG: Color32 = Color32::from_rgb(8, 8, 15);
 const PANEL: Color32 = Color32::from_rgb(13, 13, 24);
-const CARD: Color32 = Color32::from_rgb(20, 20, 36);
-const CARD_HOVER: Color32 = Color32::from_rgb(30, 30, 54);
-const CARD_HI: Color32 = Color32::from_rgb(31, 27, 64);
+// Translucent fills let the star background show through the window while text
+// stays readable. Values are premultiplied RGBA.
+const SIDEBAR_BG: Color32 = Color32::from_rgba_premultiplied(7, 7, 13, 214);
+const CARD: Color32 = Color32::from_rgba_premultiplied(18, 18, 32, 226);
+const CARD_HOVER: Color32 = Color32::from_rgba_premultiplied(28, 28, 50, 236);
+const CARD_HI: Color32 = Color32::from_rgba_premultiplied(29, 25, 60, 240);
+const HERO_BG: Color32 = Color32::from_rgba_premultiplied(11, 10, 25, 195);
+const BACKGROUND_VEIL: Color32 = Color32::from_rgba_premultiplied(3, 3, 6, 100);
 const INPUT_BG: Color32 = Color32::from_rgb(10, 10, 20);
 const BORDER: Color32 = Color32::from_rgb(40, 40, 70);
 const TEXT: Color32 = Color32::from_rgb(240, 240, 250);
@@ -47,12 +53,17 @@ const WHITE: Color32 = Color32::from_rgb(255, 255, 255);
 
 /// Start the desktop launcher window. Blocks until the window closes.
 pub fn run() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Noir Launcher")
+        .with_app_id("noir-launcher")
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([900.0, 620.0]);
+    let icon = app_icon();
+    if let Some(icon) = &icon {
+        viewport = viewport.with_icon(Arc::new(icon.clone()));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Noir Launcher")
-            .with_app_id("noir-launcher")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([900.0, 620.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -491,11 +502,17 @@ struct NoirApp {
     local_process: Option<LocalServerProcess>,
     local_pending_delete: Option<String>,
     local_console: String,
+    /// Animated star sky painted behind the whole window.
+    sky: Option<Starfield>,
+    /// NOIR CLIENT wordmark shown at the top of the sidebar.
+    logo: Option<egui::TextureHandle>,
 }
 
 impl NoirApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_style(&cc.egui_ctx);
+        let sky = Some(Starfield::new(&cc.egui_ctx));
+        let logo = load_logo_texture(&cc.egui_ctx);
         let prefs = load_prefs();
         let account = config::load_account().ok().flatten();
         Self {
@@ -591,6 +608,8 @@ impl NoirApp {
             local_process: None,
             local_pending_delete: None,
             local_console: String::new(),
+            sky,
+            logo,
         }
     }
 
@@ -1846,16 +1865,8 @@ impl NoirApp {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            draw_logo(ui);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.add_space(1.0);
-                ui.label(RichText::new("NOIR").strong().size(20.0).color(TEXT));
-                ui.label(RichText::new("CLIENT").strong().size(10.0).color(CYAN));
-            });
-        });
-        ui.add_space(24.0);
+        draw_brand(ui, self.logo.as_ref());
+        ui.add_space(22.0);
         ui.label(
             RichText::new("MENU")
                 .strong()
@@ -2166,7 +2177,11 @@ impl NoirApp {
         let compact = rect.width() < 760.0;
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(22), Color32::from_rgb(24, 21, 52));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(22),
+            HERO_BG,
+        );
         painter.circle_filled(
             rect.right_top() + Vec2::new(-30.0, -30.0),
             190.0,
@@ -3399,7 +3414,7 @@ impl NoirApp {
             });
         } else {
             for item in &self.mods_installed {
-                let bundled = item.filename == mods::BUNDLED_MOD_FILENAME;
+                let bundled = mods::is_bundled_mod_name(&item.filename);
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
@@ -4784,6 +4799,7 @@ impl eframe::App for NoirApp {
 impl NoirApp {
     /// Draw one frame. Kept separate from `eframe::App` so tests can run it headless.
     fn ui(&mut self, ctx: &egui::Context) {
+        paint_background(ctx, self.sky.as_ref());
         self.poll_channels(ctx);
 
         if self.prefs != self.saved_prefs {
@@ -4841,15 +4857,14 @@ impl NoirApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(SIDEBAR_BG)
                     .inner_margin(Margin::symmetric(16, 18)),
             )
             .show(ctx, |ui| self.sidebar(ui));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(26, 18)))
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::symmetric(26, 18)))
             .show(ctx, |ui| {
-                paint_backdrop(ui);
                 self.top_bar(ui);
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical()
@@ -4868,6 +4883,11 @@ impl NoirApp {
 
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.sky.is_some() {
+            if let Some(delay) = sky_repaint_delay(ctx) {
+                ctx.request_repaint_after(delay);
+            }
         }
     }
 }
@@ -4932,43 +4952,90 @@ fn configure_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-fn paint_backdrop(ui: &egui::Ui) {
-    let rect = ui.max_rect();
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, BG);
-    painter.circle_filled(
-        rect.right_top() + Vec2::new(-80.0, 40.0),
-        280.0,
-        Color32::from_rgba_unmultiplied(124, 92, 255, 16),
-    );
-    painter.circle_filled(
-        rect.left_bottom() + Vec2::new(60.0, -50.0),
-        260.0,
-        Color32::from_rgba_unmultiplied(56, 214, 255, 10),
-    );
+/// Client icon (256 x 256 PNG with rounded corners), compiled into the app.
+const ICON_PNG: &[u8] = include_bytes!("../assets/noir-icon.png");
+
+/// Decode an embedded PNG into 8-bit RGBA pixels.
+fn decode_png(png: &[u8]) -> Option<image::RgbaImage> {
+    Some(image::load_from_memory(png).ok()?.to_rgba8())
 }
 
-fn draw_logo(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(13), ACCENT);
-    let top = Rect::from_min_size(
-        rect.min + Vec2::new(3.0, 3.0),
-        Vec2::new(rect.width() - 6.0, 15.0),
-    );
-    painter.rect_filled(
-        top,
-        CornerRadius::same(10),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "N",
-        FontId::proportional(24.0),
-        WHITE,
-    );
-    painter.circle_filled(Pos2::new(rect.right() - 3.0, rect.top() + 3.0), 4.5, CYAN);
+/// Decode the client icon for the window title bar and taskbar.
+fn app_icon() -> Option<egui::IconData> {
+    let image = decode_png(ICON_PNG)?;
+    let (width, height) = image.dimensions();
+    Some(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// Sidebar wordmark (NOIR CLIENT, 768 x 160 PNG with a clear background).
+const LOGO_PNG: &[u8] = include_bytes!("../assets/noir-logo.png");
+
+/// Decode the sidebar wordmark into a texture.
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let image = decode_png(LOGO_PNG)?;
+    let size = [image.width() as usize, image.height() as usize];
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Some(ctx.load_texture("noir-logo", pixels, egui::TextureOptions::LINEAR))
+}
+
+/// How soon the sky asks for its next frame. Smooth while the window is
+/// focused, slow in the background, and stopped while it is minimized.
+fn sky_repaint_delay(ctx: &egui::Context) -> Option<Duration> {
+    ctx.input(|input| {
+        if input.viewport().minimized == Some(true) {
+            None
+        } else if input.focused {
+            Some(Duration::from_millis(33))
+        } else {
+            Some(Duration::from_millis(200))
+        }
+    })
+}
+
+/// Paint the animated star sky behind the whole window.
+fn paint_background(ctx: &egui::Context, sky: Option<&Starfield>) {
+    let rect = ctx.screen_rect();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    match sky {
+        Some(sky) => {
+            sky.paint(&painter, rect);
+            // A soft dark veil keeps text easy to read over bright stars.
+            painter.rect_filled(rect, CornerRadius::ZERO, BACKGROUND_VEIL);
+        }
+        None => {
+            painter.rect_filled(rect, CornerRadius::ZERO, BG);
+        }
+    }
+}
+
+/// NOIR CLIENT wordmark at the top of the sidebar. Falls back to plain text
+/// (headless tests, or if the picture does not decode).
+fn draw_brand(ui: &mut egui::Ui, logo: Option<&egui::TextureHandle>) {
+    let width = ui.available_width();
+    if let Some(logo) = logo {
+        let size = logo.size_vec2();
+        let height = if size.x > 0.0 {
+            width * size.y / size.x
+        } else {
+            40.0
+        };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        ui.painter().image(
+            logo.id(),
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            WHITE,
+        );
+        return;
+    }
+    ui.vertical(|ui| {
+        ui.label(RichText::new("NOIR").strong().size(20.0).color(TEXT));
+        ui.label(RichText::new("CLIENT").strong().size(10.0).color(CYAN));
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5988,6 +6055,180 @@ mod tests {
         assert!(cut.ends_with('…'));
     }
 
+    #[test]
+    fn sky_paint_pacing_follows_window_focus() {
+        let ctx = egui::Context::default();
+        let delay_for = |focused: bool| -> Option<Duration> {
+            let input = egui::RawInput {
+                focused,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 720.0))),
+                ..Default::default()
+            };
+            let mut delay = None;
+            let _ = ctx.run(input, |ctx| delay = sky_repaint_delay(ctx));
+            delay
+        };
+        assert_eq!(delay_for(true), Some(Duration::from_millis(33)));
+        assert_eq!(delay_for(false), Some(Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn client_icon_is_valid_with_clear_corners() {
+        let icon = app_icon().expect("client icon decodes");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        let alpha = |x: usize, y: usize| icon.rgba[(y * 256 + x) * 4 + 3];
+        assert!(alpha(0, 0) < 8 && alpha(255, 0) < 8, "top corners are clear");
+        assert!(
+            alpha(0, 255) < 8 && alpha(255, 255) < 8,
+            "bottom corners are clear"
+        );
+        assert!(alpha(128, 128) > 200, "the center is solid");
+        assert!(alpha(6, 128) > 200, "the middle of the left edge is solid");
+        // The silver N has many bright pixels.
+        let bright = icon
+            .rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200 && p[3] > 200)
+            .count();
+        assert!(bright > 1000, "bright logo pixels: {bright}");
+    }
+
+    #[test]
+    fn ico_holds_all_sizes_with_safe_frames() {
+        const ICO: &[u8] = include_bytes!("../assets/noir-icon.ico");
+        let u16_at = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let u32_at = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        assert_eq!(u16_at(ICO, 0), 0);
+        assert_eq!(u16_at(ICO, 2), 1);
+        let count = u16_at(ICO, 4) as usize;
+        assert_eq!(count, 7);
+        let mut sizes = Vec::new();
+        for index in 0..count {
+            let at = 6 + index * 16;
+            let width = if ICO[at] == 0 { 256 } else { usize::from(ICO[at]) };
+            let height = if ICO[at + 1] == 0 { 256 } else { usize::from(ICO[at + 1]) };
+            assert_eq!(width, height);
+            let bytes = u32_at(ICO, at + 8) as usize;
+            let offset = u32_at(ICO, at + 12) as usize;
+            assert!(offset + bytes <= ICO.len());
+            let frame = &ICO[offset..offset + bytes];
+            if width == 256 {
+                assert!(frame.starts_with(b"\x89PNG\r\n\x1a\n"), "256 px frame is a PNG");
+            } else {
+                // Small sizes use a bitmap frame (BITMAPINFOHEADER) for older tools.
+                assert_eq!(u32_at(frame, 0), 40);
+                assert_eq!(u32_at(frame, 4) as usize, width);
+                assert_eq!(u32_at(frame, 8) as usize, height * 2);
+                assert_eq!(u16_at(frame, 14), 32);
+            }
+            sizes.push(width);
+        }
+        assert_eq!(sizes, vec![16, 24, 32, 48, 64, 128, 256]);
+    }
+
+    #[test]
+    fn sidebar_wordmark_is_clear_and_wide() {
+        let image = decode_png(LOGO_PNG).expect("wordmark decodes");
+        let (width, height) = image.dimensions();
+        assert_eq!((width, height), (768, 160));
+        // Every edge and corner is clear, so the picture sits cleanly on the dark sidebar.
+        for x in 0..width {
+            assert_eq!(image.get_pixel(x, 0)[3], 0, "top edge {x}");
+            assert_eq!(image.get_pixel(x, height - 1)[3], 0, "bottom edge {x}");
+        }
+        for y in 0..height {
+            assert_eq!(image.get_pixel(0, y)[3], 0, "left edge {y}");
+            assert_eq!(image.get_pixel(width - 1, y)[3], 0, "right edge {y}");
+        }
+        // The art stays inside a thin even margin, so no letter is clipped and the
+        // N lines up with the menu column below.
+        let mut min_x = width;
+        let mut max_x = 0;
+        let mut min_y = height;
+        let mut max_y = 0;
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if pixel[3] > 24 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        assert!(min_x >= 1 && min_y >= 1, "art starts inside: {min_x},{min_y}");
+        assert!(
+            max_x <= width - 2 && max_y <= height - 2,
+            "art ends inside: {max_x},{max_y}"
+        );
+        assert!(min_x <= 4 && min_y <= 4, "art starts near the corner: {min_x},{min_y}");
+        // Silver letters: many solid and bright pixels.
+        let solid = image.pixels().filter(|p| p[3] > 200).count();
+        let bright = image
+            .pixels()
+            .filter(|p| p[3] > 200 && p[0] > 180 && p[1] > 180 && p[2] > 180)
+            .count();
+        assert!(solid > 2000, "solid pixels: {solid}");
+        assert!(bright > 500, "bright pixels: {bright}");
+    }
+
+    #[test]
+    fn brand_paints_the_wordmark_across_the_sidebar() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let logo = load_logo_texture(&ctx).expect("wordmark texture");
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 720.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::SidePanel::left("brand-test")
+                .exact_width(224.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(SIDEBAR_BG)
+                        .inner_margin(Margin::symmetric(16, 18)),
+                )
+                .show(ctx, |ui| draw_brand(ui, Some(&logo)));
+        });
+        let mut images = Vec::new();
+        for clipped in &output.shapes {
+            collect_textured_rect(&clipped.shape, logo.id(), &mut images);
+        }
+        assert_eq!(images.len(), 1, "one wordmark picture");
+        let rect = images[0];
+        assert!((rect.width() - 192.0).abs() < 0.01, "width {}", rect.width());
+        assert!((rect.height() - 40.0).abs() < 0.01, "height {}", rect.height());
+        assert!((rect.left() - 16.0).abs() < 0.01, "left {}", rect.left());
+        assert!((rect.top() - 18.0).abs() < 0.01, "top {}", rect.top());
+    }
+
+    fn collect_textured_rect(
+        shape: &egui::epaint::Shape,
+        texture: egui::TextureId,
+        out: &mut Vec<Rect>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Mesh(mesh) => {
+                if mesh.texture_id == texture {
+                    let mut rect = Rect::NOTHING;
+                    for vertex in &mesh.vertices {
+                        rect.extend_with(vertex.pos);
+                    }
+                    out.push(rect);
+                }
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for inner in shapes {
+                    collect_textured_rect(inner, texture, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn test_app(tab: Tab, account: Option<Account>) -> NoirApp {
         let prefs = Prefs::default();
         let mut app = NoirApp {
@@ -6083,6 +6324,8 @@ mod tests {
             local_process: None,
             local_pending_delete: None,
             local_console: String::new(),
+            sky: None,
+            logo: None,
         };
         app.mod_results_version = app.prefs.version.clone();
         app

@@ -1,7 +1,6 @@
 package dev.noir.client;
 
-import net.minecraft.client.MinecraftClient;
-import org.lwjgl.glfw.GLFW;
+import net.minecraft.client.Minecraft;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -19,19 +18,19 @@ public final class CpsTracker {
 
 	/** Called from the mouse button hook for every mouse press and release. */
 	public static void onMouseButton(int button, int action) {
-		if (action != GLFW.GLFW_PRESS) {
+		if (action != Keys.CLICK_PRESS) {
 			return;
 		}
 
-		MinecraftClient client = MinecraftClient.getInstance();
+		Minecraft client = Minecraft.getInstance();
 
-		if (client == null || client.currentScreen != null || client.player == null) {
+		if (client == null || Compat.screen(client) != null || client.player == null) {
 			return;
 		}
 
-		if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+		if (button == Keys.MOUSE_LEFT) {
 			add(LEFT);
-		} else if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+		} else if (button == Keys.MOUSE_RIGHT) {
 			add(RIGHT);
 		}
 	}

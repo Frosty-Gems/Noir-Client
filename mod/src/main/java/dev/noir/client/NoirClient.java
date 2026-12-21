@@ -1,14 +1,20 @@
 package dev.noir.client;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+//#if MC >= 260000
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+//#else
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+//#if MC >= 11500
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.option.KeyBinding;
-import net.minecraft.client.util.InputUtil;
-import net.minecraft.text.Text;
-import org.lwjgl.glfw.GLFW;
+//#endif
+//#endif
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 
 /**
  * Client entry point: key bindings, HUD, FPS presets, fullbright, zoom,
@@ -17,9 +23,9 @@ import org.lwjgl.glfw.GLFW;
 public final class NoirClient implements ClientModInitializer {
 	private static final String HUD_PREFIX = "\u00a7d\u00a7lNOIR \u00a77| ";
 
-	private static KeyBinding openMenuKey;
-	private static KeyBinding cyclePresetKey;
-	private static KeyBinding zoomKey;
+	private static KeyMapping openMenuKey;
+	private static KeyMapping cyclePresetKey;
+	private static KeyMapping zoomKey;
 	private static FpsPresets presets;
 	private static NoirConfig config;
 	private static boolean appliedStartupPreset;
@@ -31,28 +37,38 @@ public final class NoirClient implements ClientModInitializer {
 	@Override
 	public void onInitializeClient() {
 		config = NoirConfig.load();
-		presets = new FpsPresets(MinecraftClient.getInstance());
+		presets = new FpsPresets(Minecraft.getInstance());
 
-		openMenuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-				"key.noir.open_menu",
-				InputUtil.Type.KEYSYM,
-				GLFW.GLFW_KEY_RIGHT_SHIFT,
-				"category.noir"
-		));
-
-		cyclePresetKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-				"key.noir.cycle_preset",
-				InputUtil.Type.KEYSYM,
-				GLFW.GLFW_KEY_K,
-				"category.noir"
-		));
-
-		zoomKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-				"key.noir.zoom",
-				InputUtil.Type.KEYSYM,
-				GLFW.GLFW_KEY_C,
-				"category.noir"
-		));
+//#if MC >= 260000
+		KeyMapping.Category category = KeyMapping.Category.register(
+				net.minecraft.resources.Identifier.fromNamespaceAndPath("noir-client", "main"));
+		openMenuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+				"key.noir.open_menu", Keys.MENU, category));
+		cyclePresetKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+				"key.noir.cycle_preset", Keys.PRESET, category));
+		zoomKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+				"key.noir.zoom", Keys.ZOOM, category));
+//#elseif MC >= 12109
+		KeyMapping.Category category = KeyMapping.Category.register(
+//#if MC >= 12111
+				net.minecraft.resources.Identifier.fromNamespaceAndPath("noir-client", "main"));
+//#else
+				net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("noir-client", "main"));
+//#endif
+		openMenuKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.noir.open_menu", InputConstants.Type.KEYSYM, Keys.MENU, category));
+		cyclePresetKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.noir.cycle_preset", InputConstants.Type.KEYSYM, Keys.PRESET, category));
+		zoomKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.noir.zoom", InputConstants.Type.KEYSYM, Keys.ZOOM, category));
+//#else
+		openMenuKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.noir.open_menu", InputConstants.Type.KEYSYM, Keys.MENU, "category.noir"));
+		cyclePresetKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.noir.cycle_preset", InputConstants.Type.KEYSYM, Keys.PRESET, "category.noir"));
+		zoomKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.noir.zoom", InputConstants.Type.KEYSYM, Keys.ZOOM, "category.noir"));
+//#endif
 
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			// onInitializeClient can run before options are loaded, so apply once on the first tick.
@@ -61,14 +77,14 @@ public final class NoirClient implements ClientModInitializer {
 				presets.apply(FpsPresets.Preset.fromKey(config.preset));
 			}
 
-			while (openMenuKey.wasPressed()) {
-				if (client.currentScreen == null) {
-					client.setScreen(new NoirMenuScreen());
+			while (openMenuKey.consumeClick()) {
+				if (Compat.screen(client) == null) {
+					Compat.setScreen(client, new NoirMenuScreen());
 				}
 			}
 
-			while (cyclePresetKey.wasPressed()) {
-				if (client.options == null || client.currentScreen != null) {
+			while (cyclePresetKey.consumeClick()) {
+				if (client.options == null || Compat.screen(client) != null) {
 					continue;
 				}
 
@@ -77,17 +93,28 @@ public final class NoirClient implements ClientModInitializer {
 				config.save();
 
 				if (client.player != null) {
-					client.player.sendMessage(Text.literal(HUD_PREFIX + "\u00a7fFPS preset: \u00a7d"
+					net.minecraft.network.chat.Component message = Compat.txt(HUD_PREFIX + "\u00a7fFPS preset: \u00a7d"
 							+ preset.label() + " \u00a77(view distance "
-							+ client.options.getViewDistance().getValue() + ", max "
-							+ client.options.getMaxFps().getValue() + " FPS)"), false);
+							+ viewDistance(client) + ", max "
+							+ maxFps(client) + " FPS)");
+//#if MC >= 260000
+					client.player.sendSystemMessage(message);
+//#else
+					client.player.displayClientMessage(message, false);
+//#endif
 				}
 			}
 
 			if (client.options != null) {
-				if (config.fullbright && client.options.getGamma().getValue() < 1.0D) {
-					client.options.getGamma().setValue(1.0D);
+//#if MC >= 11900
+				if (config.fullbright && client.options.gamma().get() < 1.0D) {
+					client.options.gamma().set(1.0D);
 				}
+//#else
+				if (config.fullbright && client.options.gamma < 1.0D) {
+					client.options.gamma = 1.0D;
+				}
+//#endif
 
 				zoom(client);
 				toggleSneakTick(client);
@@ -101,73 +128,141 @@ public final class NoirClient implements ClientModInitializer {
 				CosmeticState.reloadIfChanged(client);
 			}
 
-			if (config.cosmetics && client.player != null && client.world != null) {
+			if (config.cosmetics && client.player != null && client.level != null) {
 				CosmeticEffects.tick(client, ticks);
 			}
 		});
 
-		HudRenderCallback.EVENT.register((context, tickCounter) -> {
-			MinecraftClient client = MinecraftClient.getInstance();
-
-			if (client.options == null || client.player == null || config == null) {
-				return;
-			}
-
-			if (client.currentScreen instanceof NoirMenuScreen menu && menu.isEditingHud()) {
-				return;
-			}
-
-			HudManager.render(context, client, false, 0, 0);
-		});
+//#if MC >= 260400
+		HudElementRegistry.addLast(net.minecraft.resources.Identifier.fromNamespaceAndPath("noir-client", "hud"),
+				context -> renderHud(context));
+//#elseif MC >= 260000
+		HudElementRegistry.addLast(net.minecraft.resources.Identifier.fromNamespaceAndPath("noir-client", "hud"),
+				(context, tickCounter) -> renderHud(context));
+//#elseif MC >= 11600
+		HudRenderCallback.EVENT.register((context, tickCounter) -> renderHud(context));
+//#elseif MC >= 11500
+		HudRenderCallback.EVENT.register(tickCounter -> renderHud(null));
+//#endif
 	}
 
-	private static void zoom(MinecraftClient client) {
-		boolean active = config.zoom && zoomKey.isPressed() && client.currentScreen == null && client.player != null;
+	/** Entry point for the 1.14 HUD mixin, which has no drawing context to pass. */
+	public static void renderHudLegacy() {
+		renderHud(null);
+	}
+
+	/** Draws the HUD over the game view. The context object is the game's drawing API for this version. */
+	private static void renderHud(Object context) {
+		Minecraft client = Minecraft.getInstance();
+		FpsMeter.frame();
+
+		if (client.options == null || client.player == null || config == null) {
+			return;
+		}
+
+		Screen screen = Compat.screen(client);
+
+		if (screen instanceof NoirMenuScreen && ((NoirMenuScreen) screen).isEditingHud()) {
+			return;
+		}
+
+		HudManager.render(context, client, false, 0, 0);
+	}
+
+	private static int viewDistance(Minecraft client) {
+//#if MC >= 11900
+		return client.options.renderDistance().get();
+//#else
+		return client.options.renderDistance;
+//#endif
+	}
+
+	private static int maxFps(Minecraft client) {
+//#if MC >= 11900
+		return client.options.framerateLimit().get();
+//#else
+		return client.options.framerateLimit;
+//#endif
+	}
+
+	private static int getFov(Minecraft client) {
+//#if MC >= 11900
+		return client.options.fov().get();
+//#else
+		return (int) Math.round(client.options.fov);
+//#endif
+	}
+
+	private static void setFov(Minecraft client, int value) {
+//#if MC >= 11900
+		client.options.fov().set(value);
+//#else
+		client.options.fov = value;
+//#endif
+	}
+
+	private static void zoom(Minecraft client) {
+		boolean active = config.zoom && zoomKey.isDown() && Compat.screen(client) == null && client.player != null;
 
 		if (active) {
 			if (!zooming) {
-				savedFov = client.options.getFov().getValue();
+				savedFov = getFov(client);
 				zooming = true;
 			}
 
-			client.options.getFov().setValue(30);
+			setFov(client, 30);
 		} else if (zooming) {
-			client.options.getFov().setValue(savedFov);
+			setFov(client, savedFov);
 			zooming = false;
 		}
 	}
 
-	private static void toggleSneakTick(MinecraftClient client) {
-		if (!config.toggleSneak || client.currentScreen != null || client.player == null) {
+	private static void toggleSneakTick(Minecraft client) {
+		if (!config.toggleSneak || Compat.screen(client) != null || client.player == null) {
 			sneakToggled = false;
 			return;
 		}
 
-		while (client.options.sneakKey.wasPressed()) {
+//#if MC >= 11500
+		while (client.options.keyShift.consumeClick()) {
+//#else
+		while (client.options.keySneak.consumeClick()) {
+//#endif
 			sneakToggled = !sneakToggled;
 		}
 	}
 
-	private static void toggleSprintTick(MinecraftClient client) {
-		if (!config.toggleSprint || client.currentScreen != null || client.player == null) {
+	private static void toggleSprintTick(Minecraft client) {
+		if (!config.toggleSprint || Compat.screen(client) != null || client.player == null) {
 			return;
 		}
 
-		if (client.options.forwardKey.isPressed()
+		if (client.options.keyUp.isDown()
+//#if MC >= 11500
+				&& !client.player.isCrouching()
+//#else
 				&& !client.player.isSneaking()
+//#endif
 				&& !client.player.isSprinting()
-				&& client.player.getHungerManager().getFoodLevel() > 6) {
+				&& client.player.getFoodData().getFoodLevel() > 6) {
 			client.player.setSprinting(true);
 		}
 	}
 
 	/** Keeps the sneak key held down while toggle sneak is on. Used by the key binding mixin. */
-	public static boolean shouldForceSneak(KeyBinding binding) {
-		MinecraftClient client = MinecraftClient.getInstance();
+	public static boolean shouldForceSneak(KeyMapping binding) {
+		Minecraft client = Minecraft.getInstance();
 
-		return sneakToggled && config != null && config.toggleSneak
-				&& client != null && client.options != null && client.currentScreen == null
-				&& binding == client.options.sneakKey;
+		if (sneakToggled && config != null && config.toggleSneak
+				&& client != null && client.options != null && Compat.screen(client) == null) {
+//#if MC >= 11500
+			return binding == client.options.keyShift;
+//#else
+			return binding == client.options.keySneak;
+//#endif
+		}
+
+		return false;
 	}
 
 	static void setSneakToggled(boolean value) {
@@ -185,7 +280,11 @@ public final class NoirClient implements ClientModInitializer {
 	/** Clear the open-menu key press so the screen can close without opening again. */
 	static void consumeOpenKey() {
 		if (openMenuKey != null) {
-			openMenuKey.setPressed(false);
+//#if MC >= 11500
+			openMenuKey.setDown(false);
+//#else
+			openMenuKey.consumeClick();
+//#endif
 		}
 	}
 
@@ -202,13 +301,17 @@ public final class NoirClient implements ClientModInitializer {
 
 	/** Fullbright raises the brightness option to its maximum. Off restores the default. */
 	static void setFullbright(boolean enabled) {
-		MinecraftClient client = MinecraftClient.getInstance();
+		Minecraft client = Minecraft.getInstance();
 
 		if (client.options == null) {
 			return;
 		}
 
-		client.options.getGamma().setValue(enabled ? 1.0D : 0.5D);
-		client.options.write();
+//#if MC >= 11900
+		client.options.gamma().set(enabled ? 1.0D : 0.5D);
+//#else
+		client.options.gamma = enabled ? 1.0D : 0.5D;
+//#endif
+		client.options.save();
 	}
 }

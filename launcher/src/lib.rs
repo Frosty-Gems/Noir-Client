@@ -11,3 +11,4 @@ pub mod mods;
 pub mod optimize;
 pub mod server;
 pub mod skins;
+pub mod starfield;

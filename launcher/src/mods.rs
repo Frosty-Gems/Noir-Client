@@ -11,24 +11,143 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The compiled Noir mod (menu, HUD, FPS presets, cosmetics) is embedded so a single
-/// launcher binary is enough for a new player. It is our own code, built from `mod/`.
-/// It is built against Minecraft 1.21.4, so it is only installed for that version.
-const BUNDLED_MOD: &[u8] = include_bytes!("../assets/noir-client-0.2.0.jar");
-pub const BUNDLED_MOD_FILENAME: &str = "noir-client-0.2.0.jar";
-pub const BUNDLED_MOD_VERSION: &str = "0.2.0";
-/// The only Minecraft version the embedded Noir mod supports.
-pub const BUNDLED_MOD_MC_VERSION: &str = "1.21.4";
+/// Version of every embedded Noir mod jar (menu, HUD, FPS presets, cosmetics).
+/// The jars are our own code, built from `mod/` with `mod/builds.txt`.
+pub const BUNDLED_MOD_VERSION: &str = "0.3.0";
 
-/// True when the embedded Noir mod can load on this Minecraft version.
+/// One embedded Noir mod jar and the Minecraft release versions it loads on.
+pub struct BundledMod {
+    pub filename: &'static str,
+    pub mc_versions: &'static [&'static str],
+    pub bytes: &'static [u8],
+}
+
+/// Every embedded Noir mod build: one jar per Minecraft era. The launcher
+/// installs the jar for the chosen Minecraft version and removes the other copies.
+pub const BUNDLED_MODS: &[BundledMod] = &[
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.14.4.jar",
+        mc_versions: &["1.14", "1.14.1", "1.14.2", "1.14.3", "1.14.4"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.14.4.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.15.2.jar",
+        mc_versions: &["1.15", "1.15.1", "1.15.2"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.15.2.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.16.5.jar",
+        mc_versions: &["1.16", "1.16.1", "1.16.2", "1.16.3", "1.16.4", "1.16.5"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.16.5.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.17.1.jar",
+        mc_versions: &["1.17", "1.17.1"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.17.1.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.18.2.jar",
+        mc_versions: &["1.18", "1.18.1", "1.18.2"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.18.2.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.19.2.jar",
+        mc_versions: &["1.19", "1.19.1", "1.19.2"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.19.2.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.19.4.jar",
+        mc_versions: &["1.19.3", "1.19.4"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.19.4.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.20.1.jar",
+        mc_versions: &["1.20", "1.20.1"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.20.1.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.20.4.jar",
+        mc_versions: &["1.20.2", "1.20.3", "1.20.4"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.20.4.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.20.6.jar",
+        mc_versions: &["1.20.5", "1.20.6"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.20.6.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.1.jar",
+        mc_versions: &["1.21", "1.21.1"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.1.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.3.jar",
+        mc_versions: &["1.21.2", "1.21.3"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.3.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.4.jar",
+        mc_versions: &["1.21.4"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.4.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.5.jar",
+        mc_versions: &["1.21.5"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.5.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.8.jar",
+        mc_versions: &["1.21.6", "1.21.7", "1.21.8"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.8.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.10.jar",
+        mc_versions: &["1.21.9", "1.21.10"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.10.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc1.21.11.jar",
+        mc_versions: &["1.21.11"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc1.21.11.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc26.1.2.jar",
+        mc_versions: &["26.1", "26.1.1", "26.1.2"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.1.2.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc26.2.jar",
+        mc_versions: &["26.2"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.2.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc26.3.jar",
+        mc_versions: &["26.3"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.3.jar"),
+    },
+    BundledMod {
+        filename: "noir-client-0.3.0+mc26.4.1.jar",
+        mc_versions: &["26.4", "26.4.1"],
+        bytes: include_bytes!("../assets/noir-mods/noir-client-0.3.0+mc26.4.1.jar"),
+    },
+];
+
+/// The embedded Noir mod build for this Minecraft version, if one exists.
+pub fn bundled_mod_for(mc_version: &str) -> Option<&'static BundledMod> {
+    let wanted = mc_version.trim();
+    BUNDLED_MODS
+        .iter()
+        .find(|build| build.mc_versions.contains(&wanted))
+}
+
+/// True when an embedded Noir mod build exists for this Minecraft version.
 pub fn bundled_mod_supports(mc_version: &str) -> bool {
-    mc_version.trim() == BUNDLED_MOD_MC_VERSION
+    bundled_mod_for(mc_version).is_some()
 }
 
 /// True for file names used by older or current copies of the embedded Noir mod.
 pub fn is_bundled_mod_name(filename: &str) -> bool {
-    filename == BUNDLED_MOD_FILENAME
-        || (filename.starts_with("noir-client-") && filename.ends_with(".jar"))
+    filename.starts_with("noir-client-") && filename.ends_with(".jar")
 }
 
 /// Delete any bundled Noir mod copy in `mods/` except `keep`. Older launcher
@@ -54,17 +173,17 @@ pub fn remove_bundled_mod(game_dir: &Path) {
     remove_old_bundled_mods(&game_dir.join("mods"), None);
 }
 
-/// Write the embedded Noir mod into `mods/` if it is missing or different.
-pub fn install_bundled_mod(game_dir: &Path) -> Result<ModInstall> {
+/// Write an embedded Noir mod build into `mods/` if it is missing or different.
+pub fn install_bundled_mod(game_dir: &Path, build: &BundledMod) -> Result<ModInstall> {
     let mods_dir = game_dir.join("mods");
     fs::create_dir_all(&mods_dir).with_context(|| format!("Could not create {}", mods_dir.display()))?;
-    remove_old_bundled_mods(&mods_dir, Some(BUNDLED_MOD_FILENAME));
-    let dest = mods_dir.join(BUNDLED_MOD_FILENAME);
+    remove_old_bundled_mods(&mods_dir, Some(build.filename));
+    let dest = mods_dir.join(build.filename);
     let downloaded = match fs::read(&dest) {
-        Ok(existing) if existing == BUNDLED_MOD => false,
+        Ok(existing) if existing == build.bytes => false,
         _ => {
             let tmp = dest.with_extension("jar.tmp");
-            fs::write(&tmp, BUNDLED_MOD).with_context(|| format!("Could not write {}", tmp.display()))?;
+            fs::write(&tmp, build.bytes).with_context(|| format!("Could not write {}", tmp.display()))?;
             fs::rename(&tmp, &dest)
                 .with_context(|| format!("Could not move the Noir mod to {}", dest.display()))?;
             true
@@ -593,7 +712,7 @@ pub fn installed_mods(game_dir: &Path) -> Result<Vec<InstalledMod>> {
         }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         let info = meta.get(filename);
-        let title = if filename == BUNDLED_MOD_FILENAME {
+        let title = if is_bundled_mod_name(filename) {
             "Noir Client (built in)".to_owned()
         } else if let Some(info) = info {
             if !info.title.trim().is_empty() {
@@ -636,7 +755,7 @@ pub fn set_mod_enabled(game_dir: &Path, filename: &str, enabled: bool) -> Result
 /// Delete an installed mod (enabled or disabled) and its metadata.
 pub fn remove_mod(game_dir: &Path, filename: &str) -> Result<()> {
     let filename = safe_jar_filename(filename)?;
-    if filename == BUNDLED_MOD_FILENAME {
+    if is_bundled_mod_name(filename) {
         bail!("The built-in Noir Client mod cannot be removed.");
     }
     let mods_dir = game_dir.join("mods");
@@ -813,7 +932,7 @@ pub fn update_all_mods(
     let installed = installed_mods(game_dir)?;
     let mut by_hash: HashMap<String, InstalledMod> = HashMap::new();
     for item in &installed {
-        if item.filename == BUNDLED_MOD_FILENAME {
+        if is_bundled_mod_name(&item.filename) {
             continue;
         }
         let path = mod_file_path(&mods_dir, &item.filename, item.enabled);
@@ -1056,14 +1175,64 @@ mod tests {
     }
 
     #[test]
-    fn bundled_mod_only_supports_its_own_minecraft_version() {
-        assert!(bundled_mod_supports("1.21.4"));
+    fn bundled_mod_table_matches_mod_builds_file() {
+        let mut table: HashMap<String, Vec<&str>> = HashMap::new();
+        for line in include_str!("../../mod/builds.txt").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('|').collect();
+            assert_eq!(parts.len(), 7, "bad builds.txt row: {line}");
+            let filename = format!("noir-client-{BUNDLED_MOD_VERSION}+mc{}.jar", parts[0]);
+            table.insert(filename, parts[6].split(',').collect());
+        }
+        assert_eq!(table.len(), BUNDLED_MODS.len());
+        let mut seen = HashSet::new();
+        for build in BUNDLED_MODS {
+            let versions = table
+                .get(build.filename)
+                .unwrap_or_else(|| panic!("{} is not in mod/builds.txt", build.filename));
+            assert_eq!(
+                &build.mc_versions, versions,
+                "{} covers other Minecraft versions than builds.txt",
+                build.filename
+            );
+            for version in build.mc_versions {
+                assert!(seen.insert(*version), "{version} is in two mod builds");
+            }
+        }
+        assert_eq!(seen.len(), 50);
+        for version in ["1.19", "1.19.2", "1.21.9", "1.21.10", "1.21.11", "26.1", "26.4.1"] {
+            assert!(bundled_mod_supports(version), "{version} should have a mod build");
+        }
+    }
+
+    #[test]
+    fn bundled_mod_covers_every_fabric_release() {
+        let mut seen = HashSet::new();
+        for build in BUNDLED_MODS {
+            assert!(is_bundled_mod_name(build.filename), "{}", build.filename);
+            assert!(build.bytes.starts_with(b"PK"), "{} is not a jar", build.filename);
+            for version in build.mc_versions {
+                assert!(seen.insert(*version), "{version} is in two mod builds");
+            }
+        }
+        // Fabric Loader supports these 50 Minecraft releases (1.14 up to 26.4.1).
+        assert_eq!(seen.len(), 50);
+        for version in [
+            "1.14", "1.14.4", "1.15.2", "1.16.5", "1.17.1", "1.18.2", "1.19.2", "1.19.4", "1.20.1",
+            "1.20.4", "1.20.6", "1.21.1", "1.21.3", "1.21.4", "1.21.5", "1.21.8", "1.21.10", "1.21.11",
+            "26.1.2", "26.2", "26.3", "26.4.1",
+        ] {
+            assert!(bundled_mod_supports(version), "{version} should have a mod build");
+        }
         assert!(bundled_mod_supports(" 1.21.4 "));
-        assert!(!bundled_mod_supports("1.21.1"));
-        assert!(!bundled_mod_supports("1.20.1"));
+        assert!(!bundled_mod_supports("1.13.2"));
         assert!(!bundled_mod_supports("1.8.9"));
+        assert!(!bundled_mod_supports("26.5"));
         assert!(is_bundled_mod_name("noir-client-0.2.0.jar"));
-        assert!(is_bundled_mod_name("noir-client-0.1.0.jar"));
+        assert!(is_bundled_mod_name("noir-client-0.3.0+mc1.21.4.jar"));
         assert!(!is_bundled_mod_name("sodium-0.6.jar"));
     }
 
@@ -1073,16 +1242,20 @@ mod tests {
         let mods = dir.join("mods");
         fs::write(mods.join("noir-client-0.1.0.jar"), b"old").unwrap();
         fs::write(mods.join("noir-client-0.2.0.jar.disabled"), b"off").unwrap();
+        fs::write(mods.join("noir-client-0.3.0+mc1.20.1.jar"), b"other").unwrap();
         fs::write(mods.join("sodium.jar"), b"keep").unwrap();
-        let install = install_bundled_mod(&dir).unwrap();
-        assert_eq!(install.path, mods.join(BUNDLED_MOD_FILENAME));
-        assert!(mods.join(BUNDLED_MOD_FILENAME).is_file());
+        let build = bundled_mod_for("1.21.4").unwrap();
+        let install = install_bundled_mod(&dir, build).unwrap();
+        assert_eq!(install.path, mods.join(build.filename));
+        assert!(mods.join(build.filename).is_file());
         assert!(!mods.join("noir-client-0.1.0.jar").exists());
         assert!(!mods.join("noir-client-0.2.0.jar.disabled").exists());
+        assert!(!mods.join("noir-client-0.3.0+mc1.20.1.jar").exists());
         assert!(mods.join("sodium.jar").is_file());
+        assert!(!install_bundled_mod(&dir, build).unwrap().downloaded);
 
         remove_bundled_mod(&dir);
-        assert!(!mods.join(BUNDLED_MOD_FILENAME).exists());
+        assert!(!mods.join(build.filename).exists());
         assert!(mods.join("sodium.jar").is_file());
         let _ = fs::remove_dir_all(&dir);
     }

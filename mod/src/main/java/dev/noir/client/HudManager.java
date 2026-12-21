@@ -1,13 +1,11 @@
 package dev.noir.client;
 
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gui.DrawContext;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.text.Text;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 
 /**
@@ -29,34 +27,56 @@ public final class HudManager {
 	}
 
 	public static boolean isEnabled(NoirConfig config, String key) {
-		return switch (key) {
-			case "fps" -> config.showFps;
-			case "cosmetic" -> config.showCosmeticLine;
-			case "coords" -> config.showCoords;
-			case "keystrokes" -> config.showKeystrokes;
-			case "armor" -> config.showArmor;
-			case "cps" -> config.showCps;
-			default -> false;
-		};
+		if ("fps".equals(key)) {
+			return config.showFps;
+		}
+		if ("cosmetic".equals(key)) {
+			return config.showCosmeticLine;
+		}
+		if ("coords".equals(key)) {
+			return config.showCoords;
+		}
+		if ("keystrokes".equals(key)) {
+			return config.showKeystrokes;
+		}
+		if ("armor".equals(key)) {
+			return config.showArmor;
+		}
+		if ("cps".equals(key)) {
+			return config.showCps;
+		}
+		return false;
 	}
 
-	public static int[] size(MinecraftClient client, String key) {
-		return switch (key) {
-			case "fps" -> new int[] { client.textRenderer.getWidth(fpsText(client)) + 16, 20 };
-			case "cosmetic" -> new int[] { client.textRenderer.getWidth(cosmeticText()) + 16, 20 };
-			case "coords" -> new int[] { client.textRenderer.getWidth(coordsText(client)) + 16, 20 };
-			case "keystrokes" -> new int[] { 74, 51 };
-			case "armor" -> new int[] { 80, 24 };
-			case "cps" -> new int[] { client.textRenderer.getWidth(cpsText()) + 16, 20 };
-			default -> new int[] { 24, 20 };
-		};
+	public static int[] size(Minecraft client, String key) {
+		Font font = client.font;
+
+		if ("fps".equals(key)) {
+			return new int[] { font.width(fpsText(client)) + 16, 20 };
+		}
+		if ("cosmetic".equals(key)) {
+			return new int[] { font.width(cosmeticText()) + 16, 20 };
+		}
+		if ("coords".equals(key)) {
+			return new int[] { font.width(coordsText(client)) + 16, 20 };
+		}
+		if ("keystrokes".equals(key)) {
+			return new int[] { 74, 51 };
+		}
+		if ("armor".equals(key)) {
+			return new int[] { 80, 24 };
+		}
+		if ("cps".equals(key)) {
+			return new int[] { font.width(cpsText()) + 16, 20 };
+		}
+		return new int[] { 24, 20 };
 	}
 
 	/** Screen rectangle of a HUD element: x, y, width, height in scaled pixels. */
-	public static int[] bounds(MinecraftClient client, String key) {
+	public static int[] bounds(Minecraft client, String key) {
 		NoirConfig config = NoirClient.config();
-		int windowWidth = Math.max(1, client.getWindow().getScaledWidth());
-		int windowHeight = Math.max(1, client.getWindow().getScaledHeight());
+		int windowWidth = Math.max(1, Compat.window(client).getGuiScaledWidth());
+		int windowHeight = Math.max(1, Compat.window(client).getGuiScaledHeight());
 		int[] size = size(client, key);
 		float[] position = config == null ? NoirConfig.defaultPosition(key, windowWidth, windowHeight)
 				: config.position(key, windowWidth, windowHeight);
@@ -67,12 +87,15 @@ public final class HudManager {
 		return new int[] { x, y, size[0], size[1] };
 	}
 
-	public static void render(DrawContext context, MinecraftClient client, boolean editor, int mouseX, int mouseY) {
+	/** Draws every enabled HUD element. {@code context} is the game's drawing context for this version. */
+	public static void render(Object context, Minecraft client, boolean editor, int mouseX, int mouseY) {
 		NoirConfig config = NoirClient.config();
 
-		if (config == null || client.player == null || client.textRenderer == null) {
+		if (config == null || client.player == null || client.font == null) {
 			return;
 		}
+
+		Gfx g = new Gfx(context);
 
 		for (int index = 0; index < KEYS.length; index++) {
 			String key = KEYS[index];
@@ -83,108 +106,98 @@ public final class HudManager {
 			}
 
 			int[] bounds = bounds(client, key);
-			drawElement(context, client, config, key, bounds[0], bounds[1]);
+			drawElement(g, client, config, key, bounds[0], bounds[1]);
 
 			if (editor) {
 				boolean hovered = mouseX >= bounds[0] - 2 && mouseX <= bounds[0] + bounds[2] + 2
 						&& mouseY >= bounds[1] - 2 && mouseY <= bounds[1] + bounds[3] + 2;
 
 				if (!enabled) {
-					context.fill(bounds[0], bounds[1], bounds[0] + bounds[2], bounds[1] + bounds[3], 0x99000000);
+					g.rect(bounds[0], bounds[1], bounds[0] + bounds[2], bounds[1] + bounds[3], 0x99000000);
 				}
 
-				outline(context, bounds[0] - 1, bounds[1] - 1, bounds[2] + 2, bounds[3] + 2,
+				outline(g, bounds[0] - 1, bounds[1] - 1, bounds[2] + 2, bounds[3] + 2,
 						hovered ? 0xFFF0ABFC : 0xAAE879F9);
 
 				String label = LABELS[index] + (enabled ? "" : " (off)");
-				int labelWidth = client.textRenderer.getWidth(label) + 8;
-				int labelX = Math.max(2, Math.min(bounds[0] - 1, client.getWindow().getScaledWidth() - labelWidth - 2));
+				int labelWidth = client.font.width(label) + 8;
+				int labelX = Math.max(2, Math.min(bounds[0] - 1, Compat.window(client).getGuiScaledWidth() - labelWidth - 2));
 				int labelY = bounds[1] >= 15 ? bounds[1] - 13 : bounds[1] + bounds[3] + 2;
-				context.fill(labelX, labelY, labelX + labelWidth, labelY + 12, 0xEE10101B);
-				context.drawTextWithShadow(client.textRenderer, label, labelX + 4, labelY + 2, 0xFFF0ABFC);
+				g.rect(labelX, labelY, labelX + labelWidth, labelY + 12, 0xEE10101B);
+				g.text(label, labelX + 4, labelY + 2, 0xFFF0ABFC);
 			}
 		}
 	}
 
-	private static void drawElement(DrawContext context, MinecraftClient client, NoirConfig config, String key, int x, int y) {
+	private static void drawElement(Gfx g, Minecraft client, NoirConfig config, String key, int x, int y) {
 		int[] size = size(client, key);
 
-		switch (key) {
-			case "fps" -> {
-				box(context, x, y, size[0], size[1]);
-				context.drawTextWithShadow(client.textRenderer, fpsText(client), x + 8, y + 6, 0xFFFFFFFF);
-			}
-			case "cosmetic" -> {
-				box(context, x, y, size[0], size[1]);
-				context.drawTextWithShadow(client.textRenderer, cosmeticText(), x + 8, y + 6, 0xFFFFFFFF);
-			}
-			case "coords" -> {
-				box(context, x, y, size[0], size[1]);
-				context.drawTextWithShadow(client.textRenderer, coordsText(client), x + 8, y + 6, 0xFFFFFFFF);
-			}
-			case "keystrokes" -> drawKeystrokes(context, client, x, y);
-			case "armor" -> drawArmor(context, client, x, y);
-			case "cps" -> {
-				box(context, x, y, size[0], size[1]);
-				context.drawTextWithShadow(client.textRenderer, cpsText(), x + 8, y + 6, 0xFFFFFFFF);
-			}
-			default -> {
-			}
+		if ("fps".equals(key)) {
+			box(g, x, y, size[0], size[1]);
+			g.text(fpsText(client), x + 8, y + 6, 0xFFFFFFFF);
+		} else if ("cosmetic".equals(key)) {
+			box(g, x, y, size[0], size[1]);
+			g.text(cosmeticText(), x + 8, y + 6, 0xFFFFFFFF);
+		} else if ("coords".equals(key)) {
+			box(g, x, y, size[0], size[1]);
+			g.text(coordsText(client), x + 8, y + 6, 0xFFFFFFFF);
+		} else if ("keystrokes".equals(key)) {
+			drawKeystrokes(g, client, x, y);
+		} else if ("armor".equals(key)) {
+			drawArmor(g, client, x, y);
+		} else if ("cps".equals(key)) {
+			box(g, x, y, size[0], size[1]);
+			g.text(cpsText(), x + 8, y + 6, 0xFFFFFFFF);
 		}
 	}
 
-	private static void drawKeystrokes(DrawContext context, MinecraftClient client, int x, int y) {
-		box(context, x, y, 74, 51);
-		boolean forward = client.options != null && client.options.forwardKey.isPressed();
-		boolean left = client.options != null && client.options.leftKey.isPressed();
-		boolean back = client.options != null && client.options.backKey.isPressed();
-		boolean right = client.options != null && client.options.rightKey.isPressed();
-		key(context, client, "W", x + 27, y + 4, forward);
-		key(context, client, "A", x + 4, y + 27, left);
-		key(context, client, "S", x + 27, y + 27, back);
-		key(context, client, "D", x + 50, y + 27, right);
+	private static void drawKeystrokes(Gfx g, Minecraft client, int x, int y) {
+		box(g, x, y, 74, 51);
+		boolean forward = client.options != null && client.options.keyUp.isDown();
+		boolean left = client.options != null && client.options.keyLeft.isDown();
+		boolean back = client.options != null && client.options.keyDown.isDown();
+		boolean right = client.options != null && client.options.keyRight.isDown();
+		key(g, "W", x + 27, y + 4, forward);
+		key(g, "A", x + 4, y + 27, left);
+		key(g, "S", x + 27, y + 27, back);
+		key(g, "D", x + 50, y + 27, right);
 	}
 
-	private static void key(DrawContext context, MinecraftClient client, String label, int x, int y, boolean pressed) {
-		context.fill(x, y, x + 20, y + 20, pressed ? ACCENT : KEY_BG);
-		outline(context, x, y, 20, 20, pressed ? ACCENT : KEY_BORDER);
-		context.drawCenteredTextWithShadow(client.textRenderer, Text.literal(label), x + 10, y + 6,
-				pressed ? TEXT_DARK : 0xFFFFFFFF);
+	private static void key(Gfx g, String label, int x, int y, boolean pressed) {
+		g.rect(x, y, x + 20, y + 20, pressed ? ACCENT : KEY_BG);
+		outline(g, x, y, 20, 20, pressed ? ACCENT : KEY_BORDER);
+		g.centered(label, x + 10, y + 6, pressed ? TEXT_DARK : 0xFFFFFFFF);
 	}
 
-	private static void drawArmor(DrawContext context, MinecraftClient client, int x, int y) {
-		box(context, x, y, 80, 24);
-		PlayerEntity player = client.player;
+	private static void drawArmor(Gfx g, Minecraft client, int x, int y) {
+		box(g, x, y, 80, 24);
+		Player player = client.player;
 
 		if (player == null) {
 			return;
 		}
 
-		List<ItemStack> armor = new ArrayList<>();
+		EquipmentSlot[] slots = { EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET };
+		int shown = 0;
 
-		for (ItemStack stack : player.getArmorItems()) {
+		for (int index = 0; index < slots.length && shown < 4; index++) {
+			ItemStack stack = player.getItemBySlot(slots[index]);
+
 			if (!stack.isEmpty()) {
-				armor.add(stack);
+				g.item(stack, x + 6 + shown * 17, y + 4);
+				shown++;
 			}
 		}
 
-		if (armor.isEmpty()) {
-			context.drawTextWithShadow(client.textRenderer, "\u00a77No armor", x + 8, y + 8, 0xFFFFFFFF);
-			return;
-		}
-
-		for (int index = 0; index < armor.size() && index < 4; index++) {
-			int itemX = x + 6 + index * 17;
-			int itemY = y + 4;
-			context.drawItem(armor.get(index), itemX, itemY);
-			context.drawStackOverlay(client.textRenderer, armor.get(index), itemX, itemY);
+		if (shown == 0) {
+			g.text("\u00a77No armor", x + 8, y + 8, 0xFFFFFFFF);
 		}
 	}
 
-	private static String fpsText(MinecraftClient client) {
+	private static String fpsText(Minecraft client) {
 		FpsPresets presets = NoirClient.presets();
 		String preset = presets == null ? "Balanced" : presets.current().label();
-		return "\u00a7d\u00a7lNOIR \u00a78| \u00a7f" + preset + " \u00a78| \u00a7f" + client.getCurrentFps() + " FPS";
+		return "\u00a7d\u00a7lNOIR \u00a78| \u00a7f" + preset + " \u00a78| \u00a7f" + FpsMeter.fps() + " FPS";
 	}
 
 	private static String cosmeticText() {
@@ -194,31 +207,40 @@ public final class HudManager {
 				: "\u00a77Cosmetic \u00a78> \u00a7f" + equipped;
 	}
 
-	private static String coordsText(MinecraftClient client) {
-		PlayerEntity player = client.player;
+	private static String coordsText(Minecraft client) {
+		Player player = client.player;
 
 		if (player == null) {
 			return "\u00a77XYZ \u00a7f0.0 \u00a78/ \u00a7f0.0 \u00a78/ \u00a7f0.0";
 		}
 
+//#if MC >= 11500
+		double posX = player.getX();
+		double posY = player.getY();
+		double posZ = player.getZ();
+//#else
+		double posX = player.x;
+		double posY = player.y;
+		double posZ = player.z;
+//#endif
 		return String.format(Locale.ROOT, "\u00a77XYZ \u00a7f%.1f \u00a78/ \u00a7f%.1f \u00a78/ \u00a7f%.1f",
-				player.getX(), player.getY(), player.getZ());
+				posX, posY, posZ);
 	}
 
 	private static String cpsText() {
 		return "\u00a77LMB \u00a7f" + CpsTracker.left() + "  \u00a78| \u00a77RMB \u00a7f" + CpsTracker.right();
 	}
 
-	private static void box(DrawContext context, int x, int y, int width, int height) {
-		context.fill(x, y, x + width, y + height, PANEL_BG);
-		outline(context, x, y, width, height, PANEL_BORDER);
-		context.fill(x, y, x + 2, y + height, ACCENT);
+	private static void box(Gfx g, int x, int y, int width, int height) {
+		g.rect(x, y, x + width, y + height, PANEL_BG);
+		outline(g, x, y, width, height, PANEL_BORDER);
+		g.rect(x, y, x + 2, y + height, ACCENT);
 	}
 
-	public static void outline(DrawContext context, int x, int y, int width, int height, int color) {
-		context.fill(x, y, x + width, y + 1, color);
-		context.fill(x, y + height - 1, x + width, y + height, color);
-		context.fill(x, y, x + 1, y + height, color);
-		context.fill(x + width - 1, y, x + width, y + height, color);
+	public static void outline(Gfx g, int x, int y, int width, int height, int color) {
+		g.rect(x, y, x + width, y + 1, color);
+		g.rect(x, y + height - 1, x + width, y + height, color);
+		g.rect(x, y, x + 1, y + height, color);
+		g.rect(x + width - 1, y, x + width, y + height, color);
 	}
 }

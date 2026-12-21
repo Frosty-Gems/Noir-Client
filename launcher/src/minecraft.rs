@@ -550,28 +550,30 @@ pub fn prepare(
                 ),
             );
         }
-        // The embedded Noir mod is compiled for one Minecraft version only. Adding it
-        // to another version makes Fabric Loader stop with an incompatible mod error.
-        let bundled = if crate::mods::bundled_mod_supports(mc_version) {
-            Some(crate::mods::install_bundled_mod(game_dir)?)
-        } else {
-            crate::mods::remove_bundled_mod(game_dir);
-            None
+        // Install the embedded Noir mod build for this Minecraft version. Any other
+        // copy in mods/ is removed first so Fabric never loads two Noir mods.
+        let bundled = match crate::mods::bundled_mod_for(mc_version) {
+            Some(build) => Some(crate::mods::install_bundled_mod(game_dir, build)?),
+            None => {
+                crate::mods::remove_bundled_mod(game_dir);
+                None
+            }
         };
         match &bundled {
             Some(bundled) => note(
                 progress,
                 format!(
-                    "  {} Noir Client mod {} (embedded)",
+                    "  {} Noir Client mod {} for Minecraft {} (embedded)",
                     if bundled.downloaded { "+" } else { "=" },
-                    bundled.version
+                    bundled.version,
+                    mc_version
                 ),
             ),
             None => note(
                 progress,
                 format!(
-                    "The Noir menu mod is built for Minecraft {} only. This version launches with the FPS mods only.",
-                    crate::mods::BUNDLED_MOD_MC_VERSION
+                    "The Noir menu mod has no build for Minecraft {}. This version launches with the FPS mods only.",
+                    mc_version
                 ),
             ),
         }
@@ -1260,19 +1262,21 @@ pub fn run(plan: &LaunchPlan) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// Minecraft 1.20.5+ needs Java 21. Older versions need Java 8 or 17.
+/// Minecraft 1.20.5+ needs Java 21, and 26.1+ needs Java 25. Older versions need Java 8 or 17.
 pub const MIN_JAVA_VERSION: u32 = 21;
 const JAVA_DOWNLOAD_URL: &str =
     "https://api.adoptium.net/v3/binary/latest/{major}/ga/{os}/{arch}/jre/hotspot/normal/eclipse";
 
-/// Java majors this launcher runs and downloads: 8, 17, 21.
+/// Java majors this launcher runs and downloads: 8, 17, 21, 25.
 fn normalize_java_major(major: u32) -> u32 {
     if major <= 8 {
         8
     } else if major <= 20 {
         17
-    } else {
+    } else if major <= 21 {
         21
+    } else {
+        25
     }
 }
 
@@ -1289,7 +1293,17 @@ fn mc_release_numbers(version: &str) -> Option<(u32, u32, u32)> {
 
 /// Java major for a Minecraft version when the manifest gives none.
 pub fn required_java_for(mc_version: &str) -> u32 {
-    match mc_release_numbers(mc_version) {
+    let trimmed = mc_version.trim();
+    // Minecraft 26.1 and newer need Java 25.
+    if trimmed
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .is_some_and(|year| year >= 26)
+    {
+        return 25;
+    }
+    match mc_release_numbers(trimmed) {
         Some((_, minor, patch)) => {
             if (minor, patch) >= (20, 5) {
                 21
@@ -1299,7 +1313,7 @@ pub fn required_java_for(mc_version: &str) -> u32 {
                 8
             }
         }
-        None if mc_version.chars().next().is_some_and(|c| c.is_ascii_digit()) => 21,
+        None if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) => 21,
         None => 8,
     }
 }
@@ -1438,7 +1452,7 @@ fn java_candidates() -> Vec<PathBuf> {
     }
 
     // Private runtimes that `install_java` adds (newest first).
-    for major in [21, 17, 8] {
+    for major in [25, 21, 17, 8] {
         if let Some(java) = find_java_in(&managed_java_dir(major)) {
             out.push(java);
         }
@@ -1512,7 +1526,7 @@ fn roots_java_homes(out: &mut Vec<PathBuf>, home: &Path) {
     }
 }
 
-/// Find an installed Java that can run a game version needing `required` (8, 17, or 21).
+/// Find an installed Java that can run a game version needing `required` (8, 17, 21, or 25).
 pub fn find_java_for(required: u32) -> Option<PathBuf> {
     let mut seen = HashSet::new();
     for candidate in java_candidates() {
@@ -1588,7 +1602,7 @@ pub fn clear_natives(game_dir: &Path) {
     let _ = fs::remove_dir_all(game_dir.join("natives"));
 }
 
-/// Download and unpack a private Java runtime for `major` (8, 17, or 21).
+/// Download and unpack a private Java runtime for `major` (8, 17, 21, or 25).
 /// Does not check for an installed Java.
 fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> Result<PathBuf> {
     let (os, extension) = if cfg!(target_os = "windows") {
@@ -2267,6 +2281,13 @@ mod tests {
         assert_eq!(required_java_for("b1.7.3"), 8);
         assert_eq!(required_java_for("24w14a"), 21);
         assert_eq!(required_java_for("1.21.5-pre1"), 21);
+        assert_eq!(required_java_for("26.1"), 25);
+        assert_eq!(required_java_for("26.1.2"), 25);
+        assert_eq!(required_java_for("26.4.1"), 25);
+        assert_eq!(normalize_java_major(25), 25);
+        assert_eq!(normalize_java_major(21), 21);
+        assert!(java_matches(25, 25));
+        assert!(!java_matches(21, 25));
         assert!(java_matches(21, 21));
         assert!(java_matches(25, 21));
         assert!(!java_matches(17, 21));

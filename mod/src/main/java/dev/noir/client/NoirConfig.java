@@ -43,7 +43,8 @@ public final class NoirConfig {
 
 		if (Files.exists(file)) {
 			try {
-				NoirConfig loaded = GSON.fromJson(Files.readString(file, StandardCharsets.UTF_8), NoirConfig.class);
+				String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+				NoirConfig loaded = GSON.fromJson(json, NoirConfig.class);
 
 				if (loaded != null) {
 					if (loaded.preset == null) {
@@ -70,7 +71,7 @@ public final class NoirConfig {
 		try {
 			Path file = path();
 			Files.createDirectories(file.getParent());
-			Files.writeString(file, GSON.toJson(this), StandardCharsets.UTF_8);
+			Files.write(file, GSON.toJson(this).getBytes(StandardCharsets.UTF_8));
 		} catch (IOException ignored) {
 			// Settings still work for this session when the file cannot be written.
 		}
@@ -119,15 +120,29 @@ public final class NoirConfig {
 	public static float[] defaultPosition(String key, int windowWidth, int windowHeight) {
 		int width = Math.max(1, windowWidth);
 		int height = Math.max(1, windowHeight);
-		int y = switch (key) {
-			case "fps" -> 2;
-			case "cosmetic" -> 24;
-			case "coords" -> 46;
-			case "cps" -> height - 135;
-			case "keystrokes" -> height - 109;
-			case "armor" -> height - 52;
-			default -> 2;
-		};
+		int y;
+
+		switch (key) {
+			case "cosmetic":
+				y = 24;
+				break;
+			case "coords":
+				y = 46;
+				break;
+			case "cps":
+				y = height - 135;
+				break;
+			case "keystrokes":
+				y = height - 109;
+				break;
+			case "armor":
+				y = height - 52;
+				break;
+			case "fps":
+			default:
+				y = 2;
+				break;
+		}
 		y = Math.max(2, Math.min(y, height - 24));
 		return new float[] { 2.0F / (float) width, y / (float) height };
 	}

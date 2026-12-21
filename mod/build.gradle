@@ -1,8 +1,37 @@
 plugins {
-	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}" apply false
+	id 'net.fabricmc.fabric-loom' version "${loom_version}" apply false
 }
 
-version = project.version
+// One jar per Minecraft era. Pick it with -Pbuild=<target>, default 1.21.4.
+def buildName = (project.findProperty('build') ?: '1.21.4').toString()
+def builds = [:]
+file('builds.txt').readLines('UTF-8').each { line ->
+	def trimmed = line.trim()
+	if (trimmed.isEmpty() || trimmed.startsWith('#')) {
+		return
+	}
+	def parts = line.split('\\|', -1) as List
+	builds[parts[0]] = [
+		target: parts[0],
+		mc: parts[1] as int,
+		java: parts[2] as int,
+		remap: parts[3] == 'true',
+		fabricApi: parts[4],
+		dep: parts[5],
+		versions: parts[6].split(',') as List
+	]
+}
+def b = builds[buildName]
+if (b == null) {
+	throw new GradleException("Unknown build '${buildName}'. Use one of: ${builds.keySet().join(', ')}")
+}
+
+def remap = b.remap
+
+apply plugin: remap ? 'net.fabricmc.fabric-loom-remap' : 'net.fabricmc.fabric-loom'
+
+version = "${mod_version}+mc${b.target}"
 group = project.group
 
 base {
@@ -14,31 +43,129 @@ repositories {
 }
 
 dependencies {
-	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
-	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-}
-
-processResources {
-	inputs.property "version", project.version
-
-	filesMatching("fabric.mod.json") {
-		expand "version": project.version
+	minecraft "com.mojang:minecraft:${b.target}"
+	if (remap) {
+		mappings loom.officialMojangMappings()
+		modImplementation "net.fabricmc:fabric-loader:${loader_version}"
+		modImplementation "net.fabricmc.fabric-api:fabric-api:${b.fabricApi}"
+	} else {
+		// Minecraft 26.1 and newer ship without obfuscation, so Loom does not remap.
+		implementation "net.fabricmc:fabric-loader:${loader_version}"
+		implementation "net.fabricmc.fabric-api:fabric-api:${b.fabricApi}"
 	}
 }
 
-tasks.withType(JavaCompile).configureEach {
-	it.options.encoding = "UTF-8"
-	it.options.release = 21
+// ---------------------------------------------------------------------------
+// Version preprocessor: //#if MC >= 12000  //#elseif ...  //#else  //#endif
+// ---------------------------------------------------------------------------
+
+def evalCond = { String expr, int mc ->
+	expr.split(/&&/).every { part ->
+		def m = (part.trim() =~ /^MC\s*(>=|<=|==|>|<)\s*(\d+)$/)
+		if (!m.matches()) {
+			throw new GradleException("Bad preprocessor condition: ${part}")
+		}
+		def op = m[0][1]
+		def n = m[0][2] as int
+		if (op == '>=') return mc >= n
+		if (op == '<=') return mc <= n
+		if (op == '==') return mc == n
+		if (op == '>') return mc > n
+		return mc < n
+	}
 }
 
-java {
-	withSourcesJar()
-	sourceCompatibility = JavaVersion.VERSION_21
-	targetCompatibility = JavaVersion.VERSION_21
+def genDir = layout.buildDirectory.dir("generated/${b.target}/java")
+
+def generateSources = tasks.register('generateSources') {
+	inputs.dir('src/main/java')
+	inputs.property('mc', b.mc)
+	outputs.dir(genDir)
+	doLast {
+		def out = genDir.get().asFile
+		out.deleteDir()
+		out.mkdirs()
+		def src = file('src/main/java')
+		def srcPath = src.toPath()
+		src.eachFileRecurse { f ->
+			if (!f.isFile()) {
+				return
+			}
+			def rel = srcPath.relativize(f.toPath()).toString().replace('\\', '/')
+			def dest = new File(out, rel)
+			dest.parentFile.mkdirs()
+			def stack = []
+			def kept = []
+			f.readLines('UTF-8').each { line ->
+				def t = line.trim()
+				def m
+				if ((m = (t =~ /^\/\/#if\s+(.+)$/))) {
+					boolean parent = stack.isEmpty() || stack.last().active
+					boolean cond = parent && evalCond(m[0][1], b.mc)
+					stack << [active: cond, taken: cond, parent: parent]
+					return
+				}
+				if ((m = (t =~ /^\/\/#elseif\s+(.+)$/))) {
+					def top = stack.last()
+					boolean cond = top.parent && !top.taken && evalCond(m[0][1], b.mc)
+					top.active = cond
+					top.taken = top.taken || cond
+					return
+				}
+				if (t == '//#else') {
+					def top = stack.last()
+					top.active = top.parent && !top.taken
+					top.taken = true
+					return
+				}
+				if (t == '//#endif') {
+					stack.removeLast()
+					return
+				}
+				if (stack.isEmpty() || stack.last().active) {
+					kept << line
+				}
+			}
+			if (!stack.isEmpty()) {
+				throw new GradleException("Unclosed //#if in ${rel}")
+			}
+			dest.setText(kept.join('\n') + '\n', 'UTF-8')
+		}
+	}
 }
 
-jar {
-	// The mod jar contains only the compiled mod and its resources.
+sourceSets {
+	main {
+		java {
+			srcDirs = [genDir]
+		}
+		resources {
+			srcDirs = ['src/main/resources']
+		}
+	}
+}
+
+tasks.named('compileJava') {
+	dependsOn generateSources
+	options.encoding = 'UTF-8'
+	options.release = b.java
+	options.compilerArgs << '-Xlint:-options'
+}
+
+processResources {
+	inputs.property 'version', project.version
+	inputs.property 'mc_dep', b.dep
+	inputs.property 'java_min', b.java
+	inputs.property 'mixin_compat', "JAVA_${b.java}"
+	inputs.property 'extra_mixins', b.mc < 11500 ? 'HudMixin' : ''
+	inputs.property 'mc_target', b.target
+
+	filesMatching('fabric.mod.json') {
+		expand version: project.version, mc_dep: b.dep, java_min: b.java
+	}
+
+	filesMatching('noir-client.mixins.json') {
+		// Minecraft 1.14 has no HUD callback in Fabric API, so that build adds a small HUD mixin.
+		expand mixin_compat: "JAVA_${b.java}", extra_mixins: (b.mc < 11500 ? ', "HudMixin"' : '')
+	}
 }

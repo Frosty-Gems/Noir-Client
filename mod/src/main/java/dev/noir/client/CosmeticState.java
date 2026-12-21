@@ -7,9 +7,7 @@ import com.google.gson.JsonParser;
 import java.io.File;
 import java.io.FileReader;
 import java.io.Reader;
-import net.minecraft.client.MinecraftClient;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import net.minecraft.client.Minecraft;
 
 /**
  * Reads config/noir-cosmetics.json, written by the Noir launcher.
@@ -26,8 +24,6 @@ import org.slf4j.LoggerFactory;
  * A missing or invalid file simply means "no cosmetic".
  */
 public final class CosmeticState {
-	private static final Logger LOGGER = LoggerFactory.getLogger("noir-client");
-
 	private static File watchedFile;
 	private static long lastModified = Long.MIN_VALUE;
 	private static boolean active;
@@ -40,8 +36,8 @@ public final class CosmeticState {
 	private CosmeticState() {
 	}
 
-	public static void reloadIfChanged(MinecraftClient client) {
-		File file = new File(client.runDirectory, "config/noir-cosmetics.json");
+	public static void reloadIfChanged(Minecraft client) {
+		File file = new File(client.gameDirectory, "config/noir-cosmetics.json");
 
 		if (watchedFile == null || !watchedFile.equals(file)) {
 			watchedFile = file;
@@ -64,9 +60,10 @@ public final class CosmeticState {
 		load(file);
 	}
 
+	@SuppressWarnings("deprecation")
 	private static void load(File file) {
 		try (Reader reader = new FileReader(file)) {
-			JsonElement rootElement = JsonParser.parseReader(reader);
+			JsonElement rootElement = new JsonParser().parse(reader);
 
 			if (!rootElement.isJsonObject()) {
 				clear();
@@ -113,7 +110,7 @@ public final class CosmeticState {
 				String name = stringField(cosmetic, "name");
 
 				equippedId = id;
-				equippedName = name == null || name.isBlank() ? id : name;
+				equippedName = name == null || name.trim().isEmpty() ? id : name;
 				style = loadedStyle.toLowerCase();
 				primary = parseColor(stringField(cosmetic, "primary"), 0xFFD166);
 				secondary = parseColor(stringField(cosmetic, "secondary"), 0xFFFFFF);
@@ -124,7 +121,6 @@ public final class CosmeticState {
 			clear();
 		} catch (Exception exception) {
 			// Bad JSON, a file being written, or a permission problem must never crash the game.
-			LOGGER.debug("Could not read Noir cosmetics file: {}", exception.getMessage());
 			clear();
 		}
 	}
