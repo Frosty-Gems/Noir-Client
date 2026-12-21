@@ -470,6 +470,7 @@ pub fn prepare(
         .find(|version| version.id == mc_version)
         .with_context(|| format!("Minecraft version {mc_version} was not found in the manifest"))?;
     let version: VersionJson = fetch_json_cached(client, &entry.url, CACHE_TTL)?;
+    let java_arch = required_java_arch(&version);
 
     let version_dir = game_dir.join("versions").join(mc_version);
     fs::create_dir_all(&version_dir)?;
@@ -761,6 +762,7 @@ pub fn prepare(
             jvm_args.extend(expand_arguments(&found.extra_jvm, &features, &vars)?);
         }
     }
+    ensure_macos_jvm_arg(&mut jvm_args, cfg!(target_os = "macos"));
     if !jvm_args.iter().any(|arg| arg == "-cp" || arg == "-classpath") {
         jvm_args.push("-cp".to_owned());
         jvm_args.push(vars["classpath"].clone());
@@ -849,9 +851,9 @@ pub fn prepare(
     args.push(main_class.clone());
     args.extend(game_args);
 
-    let java = match find_java_for(required_java) {
+    let java = match find_java_for_arch(required_java, java_arch) {
         Some(java) => Some(java),
-        None => match install_java(client, required_java, progress) {
+        None => match install_java(client, required_java, progress, java_arch) {
             Ok(java) => Some(java),
             Err(error) => {
                 note(
@@ -1228,7 +1230,7 @@ fn run_loader_installer(
         let required_java = required_java_for(mc_version);
         let java = match find_java_for(required_java) {
             Some(java) => java,
-            None => install_java(client, required_java, progress).with_context(|| {
+            None => install_java(client, required_java, progress, None).with_context(|| {
                 format!("Java {required_java} is needed to run the {label} installer and could not be installed")
             })?,
         };
@@ -1434,9 +1436,12 @@ fn java_command(program: &Path) -> std::process::Command {
     command
 }
 
-/// Major version from `java -version`, for example 21. `None` if it does not run.
-pub fn java_major_version(java: &Path) -> Option<u32> {
-    let output = java_command(java).arg("-version").output().ok()?;
+/// Run `java -XshowSettings:properties -version` and read its major version and CPU type.
+fn java_probe(java: &Path) -> Option<(u32, Option<&'static str>)> {
+    let output = java_command(java)
+        .args(["-XshowSettings:properties", "-version"])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1445,7 +1450,42 @@ pub fn java_major_version(java: &Path) -> Option<u32> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    parse_java_version(&text)
+    Some((parse_java_version(&text)?, parse_java_arch(&text)))
+}
+
+/// Major version from `java -version`, for example 21. `None` if it does not run.
+pub fn java_major_version(java: &Path) -> Option<u32> {
+    java_probe(java).map(|(major, _)| major)
+}
+
+/// Turn Java's `os.arch` value into `x86_64` or `aarch64`.
+fn normalize_java_arch(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+/// Read `os.arch = ...` from `java -XshowSettings:properties -version` output.
+fn parse_java_arch(text: &str) -> Option<&'static str> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("os.arch") {
+            if let Some((_, value)) = rest.split_once('=') {
+                return normalize_java_arch(value);
+            }
+        }
+    }
+    None
+}
+
+fn host_java_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => other,
+    }
 }
 
 fn parse_java_version(text: &str) -> Option<u32> {
@@ -1469,10 +1509,21 @@ fn java_binary_name() -> &'static str {
     if cfg!(windows) { "java.exe" } else { "java" }
 }
 
-fn managed_java_dir(major: u32) -> PathBuf {
+/// Folder name for a private Java runtime. On Apple Silicon, an Intel runtime
+/// for old Minecraft versions lives beside the native one (`java-17-x64`).
+fn managed_java_folder(major: u32, arch: Option<&str>, on_apple_silicon: bool) -> String {
+    if on_apple_silicon && arch == Some("x86_64") {
+        format!("java-{major}-x64")
+    } else {
+        format!("java-{major}")
+    }
+}
+
+fn managed_java_dir_for(major: u32, arch: Option<&str>) -> PathBuf {
+    let on_apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     crate::config::noir_root()
         .join("runtime")
-        .join(format!("java-{major}"))
+        .join(managed_java_folder(major, arch, on_apple_silicon))
 }
 
 /// Find a `bin/java` executable inside `root`, at any small depth.
@@ -1537,10 +1588,16 @@ fn java_candidates() -> Vec<PathBuf> {
         push_java_home(&mut out, &PathBuf::from(home));
     }
 
-    // Private runtimes that `install_java` adds (newest first).
+    // Private runtimes that `install_java` adds (newest first), including
+    // the Intel runtime for old Minecraft versions on Apple Silicon.
     for major in [25, 21, 17, 8] {
-        if let Some(java) = find_java_in(&managed_java_dir(major)) {
-            out.push(java);
+        for suffix in ["", "-x64"] {
+            let dir = crate::config::noir_root()
+                .join("runtime")
+                .join(format!("java-{major}{suffix}"));
+            if let Some(java) = find_java_in(&dir) {
+                out.push(java);
+            }
         }
     }
 
@@ -1614,16 +1671,75 @@ fn roots_java_homes(out: &mut Vec<PathBuf>, home: &Path) {
 
 /// Find an installed Java that can run a game version needing `required` (8, 17, 21, or 25).
 pub fn find_java_for(required: u32) -> Option<PathBuf> {
+    find_java_for_arch(required, None)
+}
+
+/// Find an installed Java for `required`, optionally limited to one CPU type
+/// (`x86_64` or `aarch64`).
+pub fn find_java_for_arch(required: u32, arch: Option<&str>) -> Option<PathBuf> {
     let mut seen = HashSet::new();
     for candidate in java_candidates() {
         if !seen.insert(candidate.clone()) {
             continue;
         }
-        if java_major_version(&candidate).is_some_and(|major| java_matches(major, required)) {
-            return Some(candidate);
+        let Some((major, found_arch)) = java_probe(&candidate) else {
+            continue;
+        };
+        if !java_matches(major, required) {
+            continue;
         }
+        if arch.is_some() && found_arch != arch {
+            continue;
+        }
+        return Some(candidate);
     }
     None
+}
+
+/// True when this library provides native files for Apple Silicon Macs.
+fn library_has_macos_arm64_native(library: &Library) -> bool {
+    if let Some((_, classifier)) = library.name.rsplit_once(':') {
+        if classifier.contains("natives-macos") && classifier.contains("arm64") {
+            return true;
+        }
+    }
+    let Some(downloads) = &library.downloads else {
+        return false;
+    };
+    if let Some(classifiers) = &downloads.classifiers {
+        if classifiers
+            .keys()
+            .any(|key| key.contains("natives-macos") && key.contains("arm64"))
+        {
+            return true;
+        }
+    }
+    downloads
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.path.as_deref())
+        .is_some_and(|path| path.contains("natives-macos-arm64"))
+}
+
+fn version_has_macos_arm64_natives(version: &VersionJson) -> bool {
+    version.libraries.iter().any(library_has_macos_arm64_native)
+}
+
+/// Minecraft 1.18.2 and older only ship Intel Mac natives, so Apple Silicon
+/// runs them with an x86_64 Java runtime under Rosetta 2.
+fn java_arch_for(version_has_arm64_natives: bool, on_apple_silicon: bool) -> Option<&'static str> {
+    if on_apple_silicon && !version_has_arm64_natives {
+        Some("x86_64")
+    } else {
+        None
+    }
+}
+
+fn required_java_arch(version: &VersionJson) -> Option<&'static str> {
+    java_arch_for(
+        version_has_macos_arm64_natives(version),
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+    )
 }
 
 /// Find an installed Java 21+ executable, or `None`.
@@ -1636,7 +1752,7 @@ pub fn find_java() -> Option<PathBuf> {
 pub fn ensure_java(client: &Client, progress: Option<Progress<'_>>) -> Result<PathBuf> {
     match find_java() {
         Some(java) => Ok(java),
-        None => install_java(client, 21, progress),
+        None => install_java(client, 21, progress, None),
     }
 }
 
@@ -1644,7 +1760,7 @@ pub fn ensure_java(client: &Client, progress: Option<Progress<'_>>) -> Result<Pa
 pub fn ensure_java_for(required: u32, client: &Client, progress: Option<Progress<'_>>) -> Result<PathBuf> {
     match find_java_for(required) {
         Some(java) => Ok(java),
-        None => install_java(client, required, progress),
+        None => install_java(client, required, progress, None),
     }
 }
 
@@ -1689,8 +1805,14 @@ pub fn clear_natives(game_dir: &Path) {
 }
 
 /// Download and unpack a private Java runtime for `major` (8, 17, 21, or 25).
+/// `want_arch` is `Some("x86_64")` for old Minecraft versions on Apple Silicon.
 /// Does not check for an installed Java.
-fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> Result<PathBuf> {
+fn install_java(
+    client: &Client,
+    major: u32,
+    progress: Option<Progress<'_>>,
+    want_arch: Option<&'static str>,
+) -> Result<PathBuf> {
     let (os, extension) = if cfg!(target_os = "windows") {
         ("windows", "zip")
     } else if cfg!(target_os = "macos") {
@@ -1698,12 +1820,22 @@ fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> 
     } else {
         ("linux", "tar.gz")
     };
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "aarch64",
+    let mut target_arch: &'static str = want_arch.unwrap_or_else(host_java_arch);
+    match target_arch {
+        "x86_64" | "aarch64" => {}
         other => bail!(
             "No Java {major} download is available for this CPU type ({other}). Install Java {major} and set JAVA_HOME."
         ),
+    }
+    // Adoptium has no macOS arm64 build for Java 8. Apple Silicon runs the
+    // Intel Java 8 runtime with Rosetta 2.
+    if cfg!(target_os = "macos") && major <= 8 && target_arch == "aarch64" {
+        target_arch = "x86_64";
+    }
+    let arch = match target_arch {
+        "x86_64" => "x64",
+        "aarch64" => "aarch64",
+        other => unreachable!("checked CPU type {other}"),
     };
     let url = JAVA_DOWNLOAD_URL
         .replace("{major}", &major.to_string())
@@ -1719,14 +1851,19 @@ fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> 
     note(
         progress,
         format!(
-            "Java {major} was not found. Downloading a private Java {major} runtime (Adoptium Temurin JRE, about 50 MB)..."
+            "Java {major} was not found. Downloading a private Java {major} runtime for {target_arch} (Adoptium Temurin JRE, about 50 MB)..."
         ),
     );
     ensure_download(client, &url, &archive_path, Checksums::NONE)
         .with_context(|| format!("Could not download the Java {major} runtime"))?;
 
-    let install_dir = managed_java_dir(major);
-    let staging = runtime_root.join(format!("java-{major}.tmp"));
+    let install_dir = managed_java_dir_for(major, Some(target_arch));
+    let folder = managed_java_folder(
+        major,
+        Some(target_arch),
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+    );
+    let staging = runtime_root.join(format!("{folder}.tmp"));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging)?;
 
@@ -1755,8 +1892,21 @@ fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> 
 
     let staged_java = find_java_in(&staging)
         .with_context(|| format!("The Java {major} download did not contain a java executable"))?;
-    let version = java_major_version(&staged_java)
-        .with_context(|| format!("The downloaded Java {major} runtime does not run on this computer"))?;
+    let Some((version, detected_arch)) = java_probe(&staged_java) else {
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&archive_path);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) && target_arch == "x86_64" {
+            bail!("The downloaded Java {major} (x86_64) runtime does not run on this computer. Minecraft 1.18.2 and older need Rosetta 2 on Apple Silicon. Run `softwareupdate --install-rosetta --agree-to-license`, then press Play again.");
+        }
+        bail!("The downloaded Java {major} runtime does not run on this computer");
+    };
+    if let Some(found) = detected_arch {
+        if found != target_arch {
+            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_file(&archive_path);
+            bail!("The downloaded Java runtime is for {found}, but {target_arch} is needed");
+        }
+    }
     if !java_matches(version, major) {
         let _ = fs::remove_dir_all(&staging);
         let _ = fs::remove_file(&archive_path);
@@ -1772,6 +1922,14 @@ fn install_java(client: &Client, major: u32, progress: Option<Progress<'_>>) -> 
         .with_context(|| format!("Java {major} was installed but its executable was not found"))?;
     note(progress, format!("Java {major} installed to {}", install_dir.display()));
     Ok(java)
+}
+
+/// Old Minecraft versions have no JVM argument list, so make sure the game
+/// starts on the first thread on macOS (GLFW needs the main thread there).
+fn ensure_macos_jvm_arg(jvm_args: &mut Vec<String>, is_macos: bool) {
+    if is_macos && !jvm_args.iter().any(|arg| arg == "-XstartOnFirstThread") {
+        jvm_args.push("-XstartOnFirstThread".to_owned());
+    }
 }
 
 fn extract_zip(archive_path: &Path, dest: &Path) -> Result<()> {
@@ -2293,6 +2451,47 @@ mod tests {
         );
         assert_eq!(parse_java_version("java version \"1.8.0_392\""), Some(8));
         assert_eq!(parse_java_version("no version here"), None);
+    }
+
+    #[test]
+    fn java_arch_text_and_game_arch_rules_are_parsed() {
+        assert_eq!(parse_java_arch("  os.arch = aarch64"), Some("aarch64"));
+        assert_eq!(parse_java_arch("os.arch = amd64"), Some("x86_64"));
+        assert_eq!(parse_java_arch("java.version = 21.0.5"), None);
+        assert_eq!(java_arch_for(false, true), Some("x86_64"));
+        assert_eq!(java_arch_for(true, true), None);
+        assert_eq!(java_arch_for(false, false), None);
+        assert_eq!(managed_java_folder(17, Some("x86_64"), true), "java-17-x64");
+        assert_eq!(managed_java_folder(17, Some("x86_64"), false), "java-17");
+        assert_eq!(managed_java_folder(25, None, true), "java-25");
+    }
+
+    #[test]
+    fn arm64_mac_natives_are_detected_in_version_libraries() {
+        let with_arm64: Vec<Library> = serde_json::from_str(
+            r#"[{"name":"org.lwjgl:lwjgl:3.3.3:natives-macos-arm64","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-macos-arm64.jar","url":"https://example.test/a.jar"}}}]"#,
+        )
+        .unwrap();
+        assert!(with_arm64.iter().any(library_has_macos_arm64_native));
+        let intel_only: Vec<Library> = serde_json::from_str(
+            r#"[{"name":"org.lwjgl:lwjgl:3.2.1","natives":{"osx":"natives-macos"},"downloads":{"artifact":{"url":"https://example.test/a.jar"},"classifiers":{"natives-macos":{"url":"https://example.test/n.jar"}}}}]"#,
+        )
+        .unwrap();
+        assert!(!intel_only.iter().any(library_has_macos_arm64_native));
+    }
+
+    #[test]
+    fn macos_adds_start_on_first_thread_once() {
+        let mut args = vec!["-cp".to_owned(), "game.jar".to_owned()];
+        ensure_macos_jvm_arg(&mut args, true);
+        ensure_macos_jvm_arg(&mut args, true);
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "-XstartOnFirstThread").count(),
+            1
+        );
+        let mut other = vec!["-cp".to_owned(), "game.jar".to_owned()];
+        ensure_macos_jvm_arg(&mut other, false);
+        assert!(!other.iter().any(|arg| arg == "-XstartOnFirstThread"));
     }
 
     #[test]

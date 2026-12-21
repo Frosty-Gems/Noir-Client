@@ -225,7 +225,21 @@ pub fn total_ram_mb() -> Option<u64> {
 }
 
 /// Total physical memory in megabytes, when the operating system can tell us.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn total_ram_mb() -> Option<u64> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let bytes: u64 = String::from_utf8_lossy(&output.stdout).trim().parse().ok()?;
+    Some(bytes / (1024 * 1024))
+}
+
+/// Total physical memory in megabytes, when the operating system can tell us.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn total_ram_mb() -> Option<u64> {
     None
 }

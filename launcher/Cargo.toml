@@ -1,6 +1,6 @@
 [package]
 name = "noir-launcher"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "Noir Client launcher: Minecraft Java + Fabric setup, FPS mods, cosmetics sync, and hosted server list."
 license = "MIT"
@@ -21,7 +21,6 @@ path = "src/bin/noir-launcher.rs"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
-eframe = { version = "0.32", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 md-5 = "0.10"
@@ -32,6 +31,12 @@ serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
 
 [profile.release]
 lto = "thin"

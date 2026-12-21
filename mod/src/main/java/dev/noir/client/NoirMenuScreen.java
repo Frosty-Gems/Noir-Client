@@ -168,7 +168,7 @@ public final class NoirMenuScreen extends Screen {
 //#if MC >= 11904
 		searchField.setHint(Compat.txt("Search settings..."));
 //#endif
-		searchField.setTextColor(0xF5F5FA);
+		searchField.setTextColor(0xFFF5F5FA);
 		searchField.setMaxLength(40);
 		searchField.setResponder(text -> {
 			search = text == null ? "" : text;
@@ -369,7 +369,7 @@ public final class NoirMenuScreen extends Screen {
 //#endif
 
 	private boolean handleClick(double mouseX, double mouseY, int button) {
-		if (button != 0) {
+		if (button != Keys.MOUSE_LEFT) {
 			return false;
 		}
 
@@ -403,7 +403,7 @@ public final class NoirMenuScreen extends Screen {
 	}
 
 	private boolean handleDrag(double mouseX, double mouseY, int button) {
-		if (editingHud && dragKey != null && button == 0) {
+		if (editingHud && dragKey != null && button == Keys.MOUSE_LEFT) {
 			moveElement(dragKey, mouseX, mouseY);
 			return true;
 		}
@@ -412,7 +412,7 @@ public final class NoirMenuScreen extends Screen {
 	}
 
 	private boolean handleRelease(double mouseX, double mouseY, int button) {
-		if (editingHud && dragKey != null && button == 0) {
+		if (editingHud && dragKey != null && button == Keys.MOUSE_LEFT) {
 			dragKey = null;
 			saveConfig();
 			return true;
@@ -545,13 +545,20 @@ public final class NoirMenuScreen extends Screen {
 //#if MC >= 260400
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor context) {
-		extractBackground(context);
+		// The game calls extractBackground before this method. Calling it here again would blur twice
+		// and throw "Can only blur once per frame".
 		renderScreen(new Gfx(context), context.mouseX(), context.mouseY(), 0.0F);
 	}
 //#elseif MC >= 260000
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor context, int mouseX, int mouseY, float deltaTicks) {
-		extractBackground(context, mouseX, mouseY, deltaTicks);
+		// The game calls extractBackground before this method, so draw only our menu here.
+		renderScreen(new Gfx(context), mouseX, mouseY, deltaTicks);
+	}
+//#elseif MC >= 12106
+	@Override
+	public void render(GuiGraphics context, int mouseX, int mouseY, float deltaTicks) {
+		// Minecraft 1.21.6 and newer call renderBackground before render, so draw only our menu here.
 		renderScreen(new Gfx(context), mouseX, mouseY, deltaTicks);
 	}
 //#elseif MC >= 12002

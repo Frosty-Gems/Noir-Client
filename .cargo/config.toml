@@ -1,0 +1,3 @@
+# Build macOS binaries for macOS 12 Monterey and newer (through macOS 27 Golden Gate).
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.0"

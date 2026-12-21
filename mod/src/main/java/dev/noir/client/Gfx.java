@@ -53,18 +53,19 @@ final class Gfx extends GuiComponent {
 //#endif
 	}
 
-	/** Draws one line of text with a drop shadow. The alpha bits of color are ignored. */
+	/** Draws one line of text with a drop shadow. The text is always fully opaque. */
 	void text(String value, int x, int y, int color) {
-		int rgb = color & 0xFFFFFF;
+		// Newer game versions skip text when the alpha bits are zero, so force alpha to 255.
+		int argb = color | 0xFF000000;
 		Minecraft client = Minecraft.getInstance();
 //#if MC >= 260000
-		((GuiGraphicsExtractor) raw).text(client.font, value, x, y, rgb);
+		((GuiGraphicsExtractor) raw).text(client.font, value, x, y, argb);
 //#elseif MC >= 12000
-		((GuiGraphics) raw).drawString(client.font, value, x, y, rgb);
+		((GuiGraphics) raw).drawString(client.font, value, x, y, argb);
 //#elseif MC >= 11600
-		client.font.drawShadow((PoseStack) raw, value, x, y, rgb);
+		client.font.drawShadow((PoseStack) raw, value, x, y, argb);
 //#else
-		client.font.drawShadow(value, x, y, rgb);
+		client.font.drawShadow(value, x, y, argb);
 //#endif
 	}
 
