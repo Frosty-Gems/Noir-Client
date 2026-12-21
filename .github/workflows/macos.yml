@@ -2,6 +2,13 @@ name: Build macOS app
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub runner label"
+        default: "macos-15"
+      tag:
+        description: "Release tag to attach files to"
+        default: "v0.1.7"
   push:
     tags:
       - "v*"
@@ -11,7 +18,7 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -163,12 +170,13 @@ jobs:
             launcher/dist/noir-client-macos-universal.dmg
 
       - name: Attach macOS files to the GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="$TAG"
           gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Noir Client $tag" --notes "Noir Client $tag"
           gh release upload "$tag" \
             launcher/dist/noir-client-macos-universal.zip \
