@@ -3,6 +3,7 @@ package dev.noir.client;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.loader.api.FabricLoader;
 //#if MC >= 260000
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -31,6 +32,7 @@ public final class NoirClient implements ClientModInitializer {
 	private static boolean appliedStartupPreset;
 	private static int ticks;
 	private static boolean zooming;
+	private static boolean ownZoom;
 	private static int savedFov;
 	private static boolean sneakToggled;
 
@@ -38,6 +40,9 @@ public final class NoirClient implements ClientModInitializer {
 	public void onInitializeClient() {
 		config = NoirConfig.load();
 		presets = new FpsPresets(Minecraft.getInstance());
+		// Zoomify (from the OneClient bundles) uses the C key and changes the FOV
+		// itself, so the Noir zoom stays off when Zoomify is installed.
+		ownZoom = !FabricLoader.getInstance().isModLoaded("zoomify");
 
 //#if MC >= 260000
 		KeyMapping.Category category = KeyMapping.Category.register(
@@ -78,7 +83,11 @@ public final class NoirClient implements ClientModInitializer {
 			}
 
 			while (openMenuKey.consumeClick()) {
-				if (Compat.screen(client) == null) {
+				Screen current = Compat.screen(client);
+				// OneConfig (from the OneClient bundles) opens its own menu on the same
+				// key press before this tick runs. Show the Noir menu on that key instead;
+				// OneConfig stays open with the /oneconfig command.
+				if (current == null || isOneConfigScreen(current)) {
 					Compat.setScreen(client, new NoirMenuScreen());
 				}
 			}
@@ -201,8 +210,13 @@ public final class NoirClient implements ClientModInitializer {
 //#endif
 	}
 
+	/** True for the OneConfig menu and HUD editor screens, which share our menu key. */
+	private static boolean isOneConfigScreen(Screen screen) {
+		return screen.getClass().getName().startsWith("org.polyfrost.oneconfig.");
+	}
+
 	private static void zoom(Minecraft client) {
-		boolean active = config.zoom && zoomKey.isDown() && Compat.screen(client) == null && client.player != null;
+		boolean active = ownZoom && config.zoom && zoomKey.isDown() && Compat.screen(client) == null && client.player != null;
 
 		if (active) {
 			if (!zooming) {

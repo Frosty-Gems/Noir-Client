@@ -5,6 +5,7 @@ pub mod api;
 pub mod config;
 pub mod curseforge;
 pub mod gui;
+pub mod instances;
 pub mod loader;
 pub mod minecraft;
 pub mod mods;

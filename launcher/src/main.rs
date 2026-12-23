@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use noir_launcher::{actions, api, config, curseforge, loader::Loader, minecraft, mods, optimize, server, skins};
+use noir_launcher::{actions, api, config, curseforge, instances, loader::Loader, minecraft, mods, optimize, server, skins};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,6 +27,10 @@ enum Commands {
     Servers(ServersArgs),
     /// Browse, install, and update mods from Modrinth or CurseForge
     Mods(ModsArgs),
+    /// Import an existing Minecraft instance folder or a modpack file (.mrpack or CurseForge zip)
+    Import(ImportArgs),
+    /// List imported instances
+    Instances,
     /// Manage the skin library and skins/capes on a Minecraft account
     Skins(SkinsArgs),
     /// Create and manage Minecraft servers on this computer
@@ -55,6 +59,9 @@ struct PlayArgs {
     /// Minecraft version (any version in Mojang's manifest)
     #[arg(long, default_value = config::DEFAULT_MC_VERSION)]
     version: String,
+    /// Imported instance id to launch (see `noir instances`); uses its version and loader
+    #[arg(long)]
+    instance: Option<String>,
     /// Mod loader: fabric, quilt, forge, neoforge, or vanilla
     #[arg(long, default_value = "fabric")]
     loader: String,
@@ -95,6 +102,48 @@ struct CosmeticsArgs {
 struct ServersArgs {
     #[arg(long)]
     api: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ImportArgs {
+    /// Instance folder or modpack file (.mrpack or CurseForge .zip)
+    path: PathBuf,
+    /// Name for the imported instance (default: detected from the folder or modpack)
+    #[arg(long)]
+    name: Option<String>,
+    /// Minecraft version (default: detected from the folder)
+    #[arg(long)]
+    version: Option<String>,
+    /// Mod loader for a folder: fabric, quilt, forge, neoforge, or vanilla
+    #[arg(long)]
+    loader: Option<String>,
+    /// Loader version to pin, for example 47.2.0 or 0.16.9 (default: detected or newest)
+    #[arg(long)]
+    loader_version: Option<String>,
+    /// Folder import: skip mods
+    #[arg(long)]
+    no_mods: bool,
+    /// Folder import: skip config files
+    #[arg(long)]
+    no_config: bool,
+    /// Folder import: skip saves/worlds
+    #[arg(long)]
+    no_saves: bool,
+    /// Folder import: skip resource packs
+    #[arg(long)]
+    no_resource_packs: bool,
+    /// Folder import: skip shader packs
+    #[arg(long)]
+    no_shader_packs: bool,
+    /// Folder import: skip kubejs, scripts, and defaultconfigs
+    #[arg(long)]
+    no_scripts: bool,
+    /// Folder import: skip options.txt and related option files
+    #[arg(long)]
+    no_options: bool,
+    /// Folder import: skip servers.dat
+    #[arg(long)]
+    no_servers: bool,
 }
 
 #[derive(Debug, Args)]
@@ -252,6 +301,8 @@ fn run() -> Result<()> {
         Commands::Cosmetics(args) => cmd_cosmetics(args),
         Commands::Servers(args) => cmd_servers(args),
         Commands::Mods(args) => cmd_mods(args),
+        Commands::Import(args) => cmd_import(args),
+        Commands::Instances => cmd_instances(),
         Commands::Skins(args) => cmd_skins(args),
         Commands::Host(args) => cmd_host(args),
         Commands::Status(args) => cmd_status(args),
@@ -260,9 +311,28 @@ fn run() -> Result<()> {
 
 fn cmd_play(args: PlayArgs) -> Result<()> {
     let memory = config::parse_memory(&args.memory)?;
-    let game_dir = match args.game_dir.as_deref() {
-        Some(path) => path.to_path_buf(),
-        None => config::instance_dir(&args.version),
+    let imported = match args.instance.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            if args.game_dir.is_some() {
+                bail!("Use --instance or --game-dir, not both.");
+            }
+            if args.vanilla {
+                bail!("Use --instance or --vanilla, not both. Imported instances keep their own loader.");
+            }
+            Some(instances::load_imported_instance(id)?.with_context(|| {
+                format!("Imported instance `{id}` was not found. Run `noir instances` to list imported instances.")
+            })?)
+        }
+        None => None,
+    };
+    let version = imported
+        .as_ref()
+        .map(|instance| instance.meta.mc_version.clone())
+        .unwrap_or_else(|| args.version.clone());
+    let game_dir = match (&imported, args.game_dir.as_deref()) {
+        (Some(instance), _) => instance.dir.clone(),
+        (None, Some(path)) => path.to_path_buf(),
+        (None, None) => config::instance_dir(&version),
     };
     std::fs::create_dir_all(&game_dir)
         .with_context(|| format!("Could not create game directory {}", game_dir.display()))?;
@@ -292,7 +362,9 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
         println!("Using Minecraft access token from NOIR_MC_ACCESS_TOKEN.");
     }
 
-    let loader = if args.vanilla {
+    let loader = if let Some(instance) = &imported {
+        instance.meta.loader
+    } else if args.vanilla {
         Loader::Vanilla
     } else {
         Loader::parse(&args.loader).with_context(|| {
@@ -301,6 +373,18 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
                 args.loader
             )
         })?
+    };
+    let loader_version = imported
+        .as_ref()
+        .and_then(|instance| instance.meta.loader_version.clone());
+    let mod_setup = if args.skip_mods {
+        minecraft::ModSetup::None
+    } else if imported.is_some() {
+        minecraft::ModSetup::BundledOnly
+    } else if loader.supports_mods() {
+        minecraft::ModSetup::Default
+    } else {
+        minecraft::ModSetup::None
     };
     let fps_preset = optimize::FpsPreset::parse(&args.fps_preset).with_context(|| {
         format!(
@@ -316,9 +400,10 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
     let plan = minecraft::prepare(
         &download_client,
         &game_dir,
-        &args.version,
+        &version,
         loader,
-        !args.skip_mods && loader.supports_mods(),
+        loader_version.as_deref(),
+        mod_setup,
         &auth,
         &memory,
         args.server.as_deref(),
@@ -338,6 +423,128 @@ fn cmd_play(args: PlayArgs) -> Result<()> {
     let code = minecraft::run(&plan)?;
     if code != 0 {
         bail!("Minecraft exited with code {code}.");
+    }
+    Ok(())
+}
+
+fn cmd_import(args: ImportArgs) -> Result<()> {
+    if args.path.is_dir() {
+        let plan = instances::detect_folder(&args.path)?;
+        let name = args
+            .name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| plan.name.clone());
+        let version = args
+            .version
+            .clone()
+            .or_else(|| plan.mc_version.clone())
+            .with_context(|| {
+                "Could not detect the Minecraft version. Pass --version <version>."
+            })?;
+        let loader = match args.loader.as_deref() {
+            Some(text) => Loader::parse(text).with_context(|| {
+                format!("Unknown loader `{text}`. Use fabric, quilt, forge, neoforge, or vanilla.")
+            })?,
+            // With --no-mods the mod jars are not copied, so a folder whose mods
+            // have no detected loader can import as Vanilla.
+            None => plan
+                .loader
+                .or_else(|| args.no_mods.then_some(Loader::Vanilla))
+                .with_context(|| {
+                    "Could not detect the mod loader. Pass --loader fabric|quilt|forge|neoforge|vanilla, or pass --no-mods to import without the mods."
+                })?,
+        };
+        let loader_version = match loader {
+            Loader::Vanilla => None,
+            // Only reuse the detected loader version when the loader did not change.
+            _ => args.loader_version.clone().or_else(|| {
+                if plan.loader == Some(loader) {
+                    plan.loader_version.clone()
+                } else {
+                    None
+                }
+            }),
+        };
+        let selection = instances::ImportSelection {
+            mods: !args.no_mods,
+            config: !args.no_config,
+            saves: !args.no_saves,
+            resource_packs: !args.no_resource_packs,
+            shader_packs: !args.no_shader_packs,
+            scripts: !args.no_scripts,
+            options: !args.no_options,
+            servers: !args.no_servers,
+        };
+        let options = instances::FolderOptions {
+            name,
+            mc_version: version,
+            loader,
+            loader_version,
+            selection,
+        };
+        let progress = |line: &str| println!("{line}");
+        let imported = instances::import_folder(&args.path, &options, Some(&progress))?;
+        println!(
+            "Imported `{}` as instance `{}` (Minecraft {} · {})",
+            imported.meta.name,
+            imported.id,
+            imported.meta.mc_version,
+            imported.loader_display()
+        );
+        println!("Instance folder: {}", imported.dir.display());
+        if !imported.meta.imported.is_empty() {
+            println!("Files: {}", imported.meta.imported.join(", "));
+        }
+        println!("Start it with: noir play --instance {}", imported.id);
+        return Ok(());
+    }
+
+    if args.version.is_some() || args.loader.is_some() || args.loader_version.is_some() {
+        bail!("Modpack files set their own Minecraft version and loader. Do not pass --version, --loader, or --loader-version.");
+    }
+    if args.no_mods
+        || args.no_config
+        || args.no_saves
+        || args.no_resource_packs
+        || args.no_shader_packs
+        || args.no_scripts
+        || args.no_options
+        || args.no_servers
+    {
+        bail!("The --no-* file group switches apply to instance folders only.");
+    }
+    let client = config::build_http_client(Duration::from_secs(180))?;
+    let progress = |line: &str| println!("{line}");
+    let imported = instances::import_archive(&client, &args.path, args.name.as_deref(), Some(&progress))?;
+    println!(
+        "Imported `{}` as instance `{}` (Minecraft {} · {})",
+        imported.meta.name,
+        imported.id,
+        imported.meta.mc_version,
+        imported.loader_display()
+    );
+    println!("Instance folder: {}", imported.dir.display());
+    println!("Start it with: noir play --instance {}", imported.id);
+    Ok(())
+}
+
+fn cmd_instances() -> Result<()> {
+    let list = instances::load_imported_instances();
+    if list.is_empty() {
+        println!("No imported instances yet. Use `noir import <folder-or-modpack>`.");
+        return Ok(());
+    }
+    for instance in &list {
+        println!(
+            "{}  {}  (Minecraft {} · {} · {} mod(s))",
+            instance.id,
+            instance.meta.name,
+            instance.meta.mc_version,
+            instance.loader_display(),
+            instance.mod_count()
+        );
+        println!("    {}", instance.dir.display());
     }
     Ok(())
 }

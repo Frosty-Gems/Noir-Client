@@ -1,16 +1,18 @@
-//! Modrinth mod browser, mod manager, mod profiles, and the FPS mod set.
-//! Files come from the mod authors' own CDN.
+//! Modrinth mod browser, mod manager, mod profiles, the OneClient in-game
+//! bundles, and the FPS mod set. Files come from the mod authors' own CDN.
 
 use crate::config;
-use crate::minecraft::{ensure_download, Checksums};
+use crate::minecraft::{ensure_download, Checksums, Progress};
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use zip::ZipArchive;
 
 /// Version of every embedded Noir mod jar (menu, HUD, FPS presets, cosmetics).
 /// The jars are our own code, built from `mod/` with `mod/builds.txt`.
@@ -199,8 +201,10 @@ pub fn install_bundled_mod(game_dir: &Path, build: &BundledMod) -> Result<ModIns
     })
 }
 
-/// Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling,
-/// BadOptimizations, Krypton, plus the Fabric API and Cloth Config they need.
+/// Fallback Fabric mod list for Minecraft versions where OneClient ships no
+/// bundles: Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast,
+/// More Culling, BadOptimizations, Krypton, plus the Fabric API and Cloth
+/// Config they need.
 pub const FPS_MODS: &[&str] = &[
     "fabric-api",
     "cloth-config",
@@ -216,10 +220,9 @@ pub const FPS_MODS: &[&str] = &[
 
 /// Extra load-time and FPS mods taken from OneClient's performance set
 /// (the Polyfrost/OneLauncher bundle metadata): C2ME, ScalableLux, Async
-/// Logger, Gnetum, Ixeris, and ModernFix. C2ME and Async Logger cut startup
-/// waits, ScalableLux and Gnetum speed up chunk light and rendering, Ixeris
-/// trims wasted work, and ModernFix speeds up mod loading. Each one is skipped
-/// when it has no build for this Minecraft version.
+/// Logger, Gnetum, Ixeris, and ModernFix. They join `FPS_MODS` as the fallback
+/// list on versions where OneClient ships no bundles. Each one is skipped when
+/// it has no build for this Minecraft version.
 pub const ONECLIENT_PERF_MODS: &[&str] = &[
     "c2me-fabric",
     "scalablelux",
@@ -608,6 +611,517 @@ fn install_in_parallel(
         .collect()
 }
 
+/// Public OneClient bundle catalog. It is the same list the official
+/// OneLauncher reads: one entry per Minecraft version and mod loader.
+const ONECLIENT_BUNDLE_METADATA_URL: &str =
+    "https://data-v2.polyfrost.org/oneclient/bundles/stable/metadata.json";
+const ONECLIENT_BUNDLE_BASE: &str = "https://data-v2.polyfrost.org";
+const ONECLIENT_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// What `install_oneclient_bundles` put in the game folder.
+#[derive(Debug, Clone)]
+pub struct OneClientInstall {
+    pub bundles: usize,
+    pub mods: usize,
+    pub shaderpacks: usize,
+    pub downloaded: usize,
+    pub failed: usize,
+    pub overrides: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OneClientMetadata {
+    #[serde(default)]
+    versions: HashMap<String, HashMap<String, Vec<OneClientBundleRef>>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OneClientBundleRef {
+    path: String,
+    #[serde(default)]
+    sha1: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleIndex {
+    #[serde(default)]
+    files: Vec<BundleIndexFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleIndexFile {
+    path: String,
+    #[serde(default)]
+    hashes: HashMap<String, String>,
+    #[serde(default)]
+    downloads: Vec<String>,
+    #[serde(default, rename = "fileSize")]
+    file_size: Option<u64>,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// One file from the OneClient bundles to put in the game folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BundleFilePlan {
+    relative: String,
+    downloads: Vec<String>,
+    sha1: Option<String>,
+    sha512: Option<String>,
+    size: Option<u64>,
+}
+
+fn oneclient_cache_dir() -> PathBuf {
+    config::noir_root().join("cache").join("oneclient")
+}
+
+/// Files that came from OneClient's bundles, saved in `<game dir>/noir-oneclient.json`.
+/// The Modrinth update check skips these, so pinned OneClient files are not replaced.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct OneClientState {
+    #[serde(default)]
+    version: String,
+    /// Paths inside the game folder, for example `mods/sodium-fabric-0.8.15+mc1.21.11.jar`.
+    #[serde(default)]
+    files: Vec<String>,
+    /// Overrides written by the launcher: path to the SHA-512 of the bytes we wrote.
+    #[serde(default)]
+    overrides: HashMap<String, String>,
+}
+
+fn oneclient_state_path(game_dir: &Path) -> PathBuf {
+    game_dir.join("noir-oneclient.json")
+}
+
+fn load_oneclient_state(game_dir: &Path) -> OneClientState {
+    fs::read_to_string(oneclient_state_path(game_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_oneclient_state(game_dir: &Path, state: &OneClientState) -> Result<()> {
+    let path = oneclient_state_path(game_dir);
+    let mut text = serde_json::to_string_pretty(state)?;
+    text.push('\n');
+    fs::write(&path, text).with_context(|| format!("Could not write {}", path.display()))
+}
+
+/// True when OneClient bundle files were installed in this game folder before.
+pub fn oneclient_installed(game_dir: &Path) -> bool {
+    !load_oneclient_state(game_dir).files.is_empty()
+}
+
+/// File names in `mods/` that came from OneClient's bundles.
+fn oneclient_mod_filenames(state: &OneClientState) -> HashSet<String> {
+    state
+        .files
+        .iter()
+        .filter_map(|relative| relative.strip_prefix("mods/"))
+        .filter(|name| !name.contains('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    hex::encode(Sha512::digest(bytes))
+}
+
+fn bundle_note(progress: Option<Progress<'_>>, message: impl AsRef<str>) {
+    let message = message.as_ref();
+    match progress {
+        Some(callback) => callback(message),
+        None => println!("{message}"),
+    }
+}
+
+/// Clean a path from a bundle file and refuse anything that could leave the game folder.
+fn safe_bundle_path(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        if part.contains(':') || part.chars().any(char::is_control) {
+            return None;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Full download URL for a bundle path from the OneClient catalog.
+fn oneclient_bundle_url(path: &str) -> Option<String> {
+    let path = path.trim();
+    if !path.starts_with("/oneclient/bundles/")
+        || path.contains("..")
+        || path.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    Some(format!("{ONECLIENT_BUNDLE_BASE}{path}"))
+}
+
+fn non_empty_hash(hashes: &HashMap<String, String>, key: &str) -> Option<String> {
+    hashes
+        .get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Read the OneClient bundle catalog. A saved copy is used while it is young;
+/// an old saved copy is used when Polyfrost cannot be reached.
+fn fetch_oneclient_metadata(client: &Client) -> Result<OneClientMetadata> {
+    let path = oneclient_cache_dir().join("metadata.json");
+    let saved = fs::read_to_string(&path).ok();
+    let fresh = fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age <= ONECLIENT_CACHE_MAX_AGE);
+    if fresh {
+        if let Some(metadata) = saved
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<OneClientMetadata>(text).ok())
+        {
+            return Ok(metadata);
+        }
+    }
+    let fallback = |error: &str| -> Result<OneClientMetadata> {
+        let Some(saved) = saved.as_deref() else {
+            bail!("{error}");
+        };
+        serde_json::from_str(saved).with_context(|| error.to_owned())
+    };
+    let response = match client.get(ONECLIENT_BUNDLE_METADATA_URL).send() {
+        Ok(response) => response,
+        Err(error) => return fallback(&format!("Could not reach the OneClient bundle list: {error}")),
+    };
+    let status = response.status();
+    let text = response.text().unwrap_or_default();
+    if !status.is_success() {
+        return fallback(&format!(
+            "The OneClient bundle list returned HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let metadata: OneClientMetadata =
+        serde_json::from_str(&text).context("The OneClient bundle list is not valid JSON")?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, &text);
+    Ok(metadata)
+}
+
+fn read_bundle_index(path: &Path) -> Result<BundleIndex> {
+    let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .with_context(|| format!("{} is not a valid OneClient bundle file", path.display()))?;
+    let mut entry = archive
+        .by_name("modrinth.index.json")
+        .context("The OneClient bundle has no modrinth.index.json")?;
+    let mut text = String::new();
+    entry
+        .by_ref()
+        .take(8 * 1024 * 1024)
+        .read_to_string(&mut text)
+        .context("Could not read the OneClient bundle index")?;
+    serde_json::from_str(&text).context("The OneClient bundle index is not valid JSON")
+}
+
+/// Add one bundle's enabled files to the plan. Shared files (OneConfig and
+/// other common mods are in every bundle) are installed once.
+fn add_bundle_files(index: &BundleIndex, seen: &mut HashSet<String>, plan: &mut Vec<BundleFilePlan>) {
+    for file in &index.files {
+        if !file.enabled {
+            continue;
+        }
+        let Some(relative) = safe_bundle_path(&file.path) else {
+            continue;
+        };
+        let downloads: Vec<String> = file
+            .downloads
+            .iter()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| url.starts_with("https://"))
+            .collect();
+        if downloads.is_empty() || !seen.insert(relative.clone()) {
+            continue;
+        }
+        plan.push(BundleFilePlan {
+            relative,
+            downloads,
+            sha1: non_empty_hash(&file.hashes, "sha1"),
+            sha512: non_empty_hash(&file.hashes, "sha512"),
+            size: file.file_size.filter(|size| *size > 0),
+        });
+    }
+}
+
+/// Copy bundle overrides into the game folder. A missing file is written, and a
+/// file that still holds exactly what the launcher wrote before is replaced when
+/// a newer bundle changes it. A file the user edited is left alone.
+fn apply_bundle_overrides(bundle_path: &Path, game_dir: &Path, state: &mut OneClientState) -> usize {
+    let Ok(file) = File::open(bundle_path) else {
+        return 0;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return 0;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for index in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(index) {
+            if !entry.is_dir() {
+                names.push(entry.name().to_owned());
+            }
+        }
+    }
+    let mut written = 0usize;
+    for name in names {
+        let normalized = name.replace('\\', "/");
+        let relative = normalized
+            .strip_prefix("overrides/")
+            .or_else(|| normalized.strip_prefix("client-overrides/"))
+            .and_then(safe_bundle_path);
+        let Some(relative) = relative else {
+            continue;
+        };
+        let dest = game_dir.join(&relative);
+        let Ok(mut entry) = archive.by_name(&name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if entry
+            .by_ref()
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        let new_hash = hash_bytes(&bytes);
+        match fs::read(&dest) {
+            Ok(existing) if existing == bytes => {
+                state.overrides.insert(relative, new_hash);
+                continue;
+            }
+            Ok(existing) => {
+                let unchanged = state
+                    .overrides
+                    .get(&relative)
+                    .is_some_and(|old| *old == hash_bytes(&existing));
+                if !unchanged {
+                    continue;
+                }
+            }
+            Err(_) => {}
+        }
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(&dest, &bytes).is_ok() {
+            state.overrides.insert(relative, new_hash);
+            written += 1;
+        }
+    }
+    written
+}
+
+/// Install OneClient's default in-game content for this Minecraft version: the
+/// HUD, Performance, QoL and Utility bundles of the official OneClient, with
+/// the same mods, shaderpacks and config overrides. The bundle catalog, files
+/// and hashes come from Polyfrost's public OneClient bundle list.
+///
+/// Returns `Ok(None)` when OneClient has no bundles for this Minecraft version
+/// or the catalog cannot be read; the caller then uses `install_fps_mods`.
+/// Bundle files are saved in the Noir cache, so later launches only check the
+/// game folder. Files that fail to download are counted in `failed` and tried
+/// again on the next launch.
+pub fn install_oneclient_bundles(
+    client: &Client,
+    game_dir: &Path,
+    mc_version: &str,
+    progress: Option<Progress<'_>>,
+) -> Result<Option<OneClientInstall>> {
+    let metadata = match fetch_oneclient_metadata(client) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(None),
+    };
+    let Some(bundles) = metadata
+        .versions
+        .get(mc_version.trim())
+        .and_then(|loaders| loaders.get("fabric"))
+        .filter(|bundles| !bundles.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    // Download and check every bundle first, before any file goes into the game
+    // folder, so a broken bundle list never mixes with the fallback FPS mods.
+    let cache_dir = oneclient_cache_dir().join("bundles");
+    let mut archives: Vec<(PathBuf, BundleIndex)> = Vec::new();
+    for entry in bundles {
+        let url = oneclient_bundle_url(&entry.path)
+            .with_context(|| format!("The OneClient bundle list has a bad path `{}`.", entry.path))?;
+        let Some(name) = entry
+            .path
+            .rsplit('/')
+            .next()
+            .and_then(safe_bundle_path)
+            .filter(|name| name.ends_with(".mrpack"))
+        else {
+            bail!(
+                "The OneClient bundle list has a bad file name `{}`.",
+                entry.path
+            );
+        };
+        let cached = cache_dir.join(&name);
+        let sha1 = entry.sha1.trim();
+        ensure_download(
+            client,
+            &url,
+            &cached,
+            Checksums {
+                sha1: (!sha1.is_empty()).then_some(sha1),
+                sha512: None,
+                size: None,
+                quick_skip: false,
+            },
+        )
+        .with_context(|| format!("Could not download OneClient bundle {name}"))?;
+        let index = read_bundle_index(&cached)?;
+        archives.push((cached, index));
+    }
+
+    let mut seen = HashSet::new();
+    let mut plan: Vec<BundleFilePlan> = Vec::new();
+    for (_, index) in &archives {
+        add_bundle_files(index, &mut seen, &mut plan);
+    }
+
+    let previous = load_oneclient_state(game_dir);
+    let total = plan.len();
+    let mut downloaded = 0usize;
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+    for (position, item) in plan.iter().enumerate() {
+        let dest = game_dir.join(&item.relative);
+        let present = item
+            .size
+            .is_some_and(|size| fs::metadata(&dest).is_ok_and(|meta| meta.len() == size));
+        if !present {
+            bundle_note(
+                progress,
+                format!(
+                    "Downloading OneClient files ({}/{total}): {}",
+                    position + 1,
+                    item.relative
+                ),
+            );
+        }
+        let checksums = Checksums {
+            sha1: item.sha1.as_deref(),
+            sha512: item.sha512.as_deref(),
+            size: item.size,
+            quick_skip: item.size.is_some(),
+        };
+        let mut last_error: Option<String> = None;
+        let mut ok = false;
+        let mut fetched = false;
+        for url in &item.downloads {
+            match ensure_download(client, url, &dest, checksums.clone()) {
+                Ok(new_file) => {
+                    ok = true;
+                    fetched = new_file;
+                    break;
+                }
+                Err(error) => last_error = Some(format!("{error:#}")),
+            }
+        }
+        if ok {
+            if fetched {
+                downloaded += 1;
+            }
+        } else {
+            failed += 1;
+            if first_error.is_none() {
+                first_error = Some(format!(
+                    "{}: {}",
+                    item.relative,
+                    last_error.unwrap_or_else(|| "no download URL".to_owned())
+                ));
+            }
+        }
+    }
+
+    // Files from an older bundle list that this list no longer names are removed,
+    // so a mod that changed its file name does not stay next to its new copy.
+    let planned: HashSet<&str> = plan.iter().map(|item| item.relative.as_str()).collect();
+    if failed == 0 {
+        for old in &previous.files {
+            if planned.contains(old.as_str()) {
+                continue;
+            }
+            let Some(safe) = safe_bundle_path(old) else {
+                continue;
+            };
+            let path = game_dir.join(&safe);
+            let _ = fs::remove_file(&path);
+            if safe.starts_with("mods/") {
+                let disabled = path.with_file_name(format!(
+                    "{}.disabled",
+                    path.file_name().and_then(|name| name.to_str()).unwrap_or("")
+                ));
+                let _ = fs::remove_file(disabled);
+            }
+        }
+    }
+
+    let mut state = OneClientState {
+        version: mc_version.trim().to_owned(),
+        files: plan.iter().map(|item| item.relative.clone()).collect(),
+        overrides: previous.overrides,
+    };
+    let mut overrides = 0usize;
+    for (cached, _) in &archives {
+        overrides += apply_bundle_overrides(cached, game_dir, &mut state);
+    }
+    if let Err(error) = save_oneclient_state(game_dir, &state) {
+        bundle_note(
+            progress,
+            format!("  Could not save the OneClient file list: {error:#}"),
+        );
+    }
+    if let Some(error) = first_error {
+        bundle_note(progress, format!("  OneClient download warning: {error}"));
+    }
+
+    Ok(Some(OneClientInstall {
+        bundles: bundles.len(),
+        mods: plan
+            .iter()
+            .filter(|item| item.relative.starts_with("mods/"))
+            .count(),
+        shaderpacks: plan
+            .iter()
+            .filter(|item| item.relative.starts_with("shaderpacks/"))
+            .count(),
+        downloaded,
+        failed,
+        overrides,
+    }))
+}
+
 /// Optional FPS mods that have Forge and NeoForge builds on Modrinth.
 pub const FORGE_FPS_MODS: &[&str] = &[
     "ferrite-core",
@@ -978,9 +1492,12 @@ pub fn update_all_mods(
 ) -> Result<Vec<ModInstall>> {
     let mods_dir = game_dir.join("mods");
     let installed = installed_mods(game_dir)?;
+    // OneClient bundle files keep the exact versions OneClient pins, so the
+    // Modrinth update check leaves them alone.
+    let bundle_mods = oneclient_mod_filenames(&load_oneclient_state(game_dir));
     let mut by_hash: HashMap<String, InstalledMod> = HashMap::new();
     for item in &installed {
-        if is_bundled_mod_name(&item.filename) {
+        if is_bundled_mod_name(&item.filename) || bundle_mods.contains(&item.filename) {
             continue;
         }
         let path = mod_file_path(&mods_dir, &item.filename, item.enabled);
@@ -1373,6 +1890,146 @@ mod tests {
         }
         assert!(FORGE_FPS_MODS.contains(&"modernfix"));
         assert_eq!(ONECLIENT_PERF_MODS.len(), 6);
+    }
+
+    #[test]
+    fn oneclient_bundle_list_picks_fabric_bundles() {
+        let metadata: OneClientMetadata = serde_json::from_str(
+            r#"{
+                "versions": {
+                    "1.21.11": {"fabric": [
+                        {"path": "/oneclient/bundles/stable/hud-1.21.11-fabric.mrpack", "sha1": "aa"},
+                        {"path": "/oneclient/bundles/stable/performance-1.21.11-fabric.mrpack", "sha1": "bb"}
+                    ]},
+                    "1.8.9": {"ornithe": [{"path": "/oneclient/bundles/stable/hud-1.8.9-ornithe.mrpack", "sha1": "cc"}]}
+                },
+                "modrinthVersions": {"1.21.11": "JMGgPFkl"}
+            }"#,
+        )
+        .unwrap();
+        let bundles = metadata
+            .versions
+            .get("1.21.11")
+            .and_then(|loaders| loaders.get("fabric"))
+            .unwrap();
+        assert_eq!(bundles.len(), 2);
+        assert!(metadata.versions.get("1.21.4").is_none());
+        assert!(metadata
+            .versions
+            .get("1.8.9")
+            .and_then(|loaders| loaders.get("fabric"))
+            .is_none());
+        assert_eq!(
+            oneclient_bundle_url(&bundles[0].path).as_deref(),
+            Some("https://data-v2.polyfrost.org/oneclient/bundles/stable/hud-1.21.11-fabric.mrpack")
+        );
+        assert!(oneclient_bundle_url("https://evil.example/x.mrpack").is_none());
+        assert!(oneclient_bundle_url("/oneclient/bundles/../admin").is_none());
+    }
+
+    #[test]
+    fn oneclient_bundle_files_skip_disabled_and_duplicates() {
+        let index: BundleIndex = serde_json::from_str(
+            r#"{
+                "files": [
+                    {"path": "mods/OneConfig.jar", "enabled": true, "fileSize": 12,
+                     "hashes": {"sha1": "aa", "sha512": "bb"},
+                     "downloads": ["https://cdn.modrinth.com/data/AibBIVmj/versions/v/OneConfig.jar"]},
+                    {"path": "mods/Jade.jar", "enabled": false,
+                     "downloads": ["https://cdn.modrinth.com/data/jade/versions/v/Jade.jar"]},
+                    {"path": "mods/Sodium.jar",
+                     "downloads": ["https://cdn.modrinth.com/data/AANobbMI/versions/v/Sodium.jar"]},
+                    {"path": "mods/Server.jar", "enabled": true, "env": {"client": "unsupported", "server": "required"},
+                     "downloads": ["https://cdn.modrinth.com/data/server/versions/v/Server.jar"]},
+                    {"path": "../evil.jar", "enabled": true,
+                     "downloads": ["https://cdn.modrinth.com/data/evil/versions/v/evil.jar"]},
+                    {"path": "mods/Http.jar", "enabled": true,
+                     "downloads": ["http://plain.example/Http.jar"]},
+                    {"path": "shaderpacks/BSL.zip", "enabled": true,
+                     "downloads": ["https://cdn.modrinth.com/data/bsl/versions/v/BSL.zip"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut seen = HashSet::new();
+        let mut plan = Vec::new();
+        add_bundle_files(&index, &mut seen, &mut plan);
+        let names: Vec<&str> = plan.iter().map(|item| item.relative.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "mods/OneConfig.jar",
+                "mods/Sodium.jar",
+                "mods/Server.jar",
+                "shaderpacks/BSL.zip"
+            ]
+        );
+        // A file without `enabled` counts as enabled, and shared files are listed once.
+        assert_eq!(plan[0].sha1.as_deref(), Some("aa"));
+        assert_eq!(plan[0].size, Some(12));
+        let mut second = Vec::new();
+        add_bundle_files(&index, &mut seen, &mut second);
+        assert!(second.is_empty());
+        for bad in ["", "/mods/a.jar", "mods/../../a.jar", "C:/mods/a.jar", "mods\\..\\a.jar"] {
+            assert!(safe_bundle_path(bad).is_none(), "`{bad}` should fail");
+        }
+    }
+
+    #[test]
+    fn oneclient_bundle_reads_index_and_keeps_user_overrides() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        fn write_bundle(path: &Path, override_text: &[u8]) {
+            let index = r#"{"versionId": "1.0.0", "files": [{"path": "mods/a.jar", "enabled": true, "fileSize": 3, "hashes": {"sha1": "aa"}, "downloads": ["https://cdn.modrinth.com/data/a/versions/v/a.jar"]}]}"#;
+            let file = File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+            writer.start_file("modrinth.index.json", options).unwrap();
+            writer.write_all(index.as_bytes()).unwrap();
+            writer
+                .start_file("overrides/config/fabric_loader_dependencies.json", options)
+                .unwrap();
+            writer.write_all(override_text).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let dir = temp_dir("oneclient");
+        let bundle_v1 = dir.join("hud-v1.mrpack");
+        let bundle_v2 = dir.join("hud-v2.mrpack");
+        write_bundle(&bundle_v1, b"{\"version\": 1}");
+        write_bundle(&bundle_v2, b"{\"version\": 2}");
+        let parsed = read_bundle_index(&bundle_v1).unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert!(parsed.files[0].enabled);
+
+        let game = dir.join("game");
+        assert!(!oneclient_installed(&game));
+        let mut state = OneClientState::default();
+        assert_eq!(apply_bundle_overrides(&bundle_v1, &game, &mut state), 1);
+        let dest = game.join("config").join("fabric_loader_dependencies.json");
+        assert_eq!(fs::read(&dest).unwrap(), b"{\"version\": 1}");
+        // Same bundle again: nothing to write.
+        assert_eq!(apply_bundle_overrides(&bundle_v1, &game, &mut state), 0);
+        // A newer bundle replaces the file while it is still the one we wrote.
+        assert_eq!(apply_bundle_overrides(&bundle_v2, &game, &mut state), 1);
+        assert_eq!(fs::read(&dest).unwrap(), b"{\"version\": 2}");
+        // After the user edits it, later bundles leave it alone.
+        fs::write(&dest, b"mine").unwrap();
+        assert_eq!(apply_bundle_overrides(&bundle_v2, &game, &mut state), 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"mine");
+
+        // The saved file list marks the bundle mods so updates skip them.
+        state.files.push("mods/a.jar".to_owned());
+        state.files.push("shaderpacks/BSL.zip".to_owned());
+        save_oneclient_state(&game, &state).unwrap();
+        assert!(oneclient_installed(&game));
+        let loaded = load_oneclient_state(&game);
+        assert_eq!(loaded.version, "");
+        let bundle_mods = oneclient_mod_filenames(&loaded);
+        assert!(bundle_mods.contains("a.jar"));
+        assert_eq!(bundle_mods.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

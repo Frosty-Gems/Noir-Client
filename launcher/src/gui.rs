@@ -9,6 +9,7 @@ use crate::actions;
 use crate::api::{self, ServerInfo};
 use crate::config::{self, Account, Cosmetic, CosmeticsFile};
 use crate::curseforge::{self, CfFile, CfMod};
+use crate::instances::{self, FolderOptions, ImportKind, ImportPlan, ImportSelection, ImportedInstance};
 use crate::loader::Loader;
 use crate::minecraft::{self, VersionEntry};
 use crate::mods::{self, InstalledMod, ModProfiles, ModSearchHit, ProjectVersion};
@@ -89,6 +90,9 @@ struct Prefs {
     api_url: String,
     #[serde(default = "default_version")]
     version: String,
+    /// Imported instance id under `instances/imported`. Empty uses the per-version instance.
+    #[serde(default)]
+    instance_id: String,
     #[serde(default = "default_fabric")]
     fabric: bool,
     /// Mod loader key: fabric, quilt, forge, neoforge, or vanilla. Empty uses `fabric`.
@@ -152,6 +156,7 @@ impl Default for Prefs {
             server: String::new(),
             api_url: String::new(),
             version: default_version(),
+            instance_id: String::new(),
             fabric: default_fabric(),
             loader: String::new(),
             jvm_args: String::new(),
@@ -303,13 +308,15 @@ fn active_loader(prefs: &Prefs) -> Loader {
 fn set_loader(prefs: &mut Prefs, loader: Loader) {
     prefs.loader = loader.key().to_owned();
     prefs.fabric = loader.supports_mods();
+    // Changing the loader switches away from an imported instance to the normal version instance.
+    prefs.instance_id.clear();
 }
 
-/// Short loader label for the chosen version, for example `Fabric 0.20.1 + FPS mods`.
+/// Short loader label for the chosen version, for example `Fabric 0.20.1 + mods`.
 fn loader_label(loader: Loader) -> String {
     match loader {
-        Loader::Fabric => format!("Fabric {} + FPS mods", config::DEFAULT_FABRIC_LOADER),
-        Loader::Quilt => "Quilt Loader + FPS mods".to_owned(),
+        Loader::Fabric => format!("Fabric {} + mods", config::DEFAULT_FABRIC_LOADER),
+        Loader::Quilt => "Quilt Loader + mods".to_owned(),
         Loader::Forge => "Forge".to_owned(),
         Loader::NeoForge => "NeoForge".to_owned(),
         Loader::Vanilla => "Vanilla".to_owned(),
@@ -324,6 +331,7 @@ fn loader_label(loader: Loader) -> String {
 enum Tab {
     Home,
     Versions,
+    Instances,
     AddMods,
     Mods,
     Skins,
@@ -383,6 +391,11 @@ enum LinkMsg {
         verification_uri: String,
     },
     Finished(Result<Account, String>),
+}
+
+enum ImportMsg {
+    Log(String),
+    Finished(Result<ImportedInstance, String>),
 }
 
 type CosmeticsResult = Result<CosmeticsFile, String>;
@@ -502,6 +515,28 @@ struct NoirApp {
     local_process: Option<LocalServerProcess>,
     local_pending_delete: Option<String>,
     local_console: String,
+
+    // Instances & modpacks page.
+    imported_instances: Vec<ImportedInstance>,
+    instance_folder_input: String,
+    instance_folder_plan: Option<ImportPlan>,
+    instance_folder_error: Option<String>,
+    instance_name_edit: String,
+    instance_version_edit: String,
+    instance_loader_edit: Loader,
+    instance_loader_version_edit: String,
+    /// True when the folder holds mods but no loader was detected.
+    instance_loader_required: bool,
+    instance_selection: ImportSelection,
+    modpack_input: String,
+    modpack_plan: Option<ImportPlan>,
+    modpack_error: Option<String>,
+    modpack_name_edit: String,
+    import_rx: Option<Receiver<ImportMsg>>,
+    import_busy: Option<String>,
+    import_progress: String,
+    instance_message: Option<(String, bool)>,
+    instance_pending_delete: Option<String>,
     /// Animated star sky painted behind the whole window.
     sky: Option<Starfield>,
     /// NOIR CLIENT wordmark shown at the top of the sidebar.
@@ -513,7 +548,16 @@ impl NoirApp {
         configure_style(&cc.egui_ctx);
         let sky = Some(Starfield::new(&cc.egui_ctx));
         let logo = load_logo_texture(&cc.egui_ctx);
-        let prefs = load_prefs();
+        let mut prefs = load_prefs();
+        let imported_instances = instances::load_imported_instances();
+        if !prefs.instance_id.trim().is_empty()
+            && !imported_instances
+                .iter()
+                .any(|item| item.id == prefs.instance_id.trim())
+        {
+            // The instance folder was removed outside the launcher. Fall back to the normal version.
+            prefs.instance_id.clear();
+        }
         let account = config::load_account().ok().flatten();
         Self {
             tab: Tab::Home,
@@ -608,6 +652,25 @@ impl NoirApp {
             local_process: None,
             local_pending_delete: None,
             local_console: String::new(),
+            imported_instances,
+            instance_folder_input: String::new(),
+            instance_folder_plan: None,
+            instance_folder_error: None,
+            instance_name_edit: String::new(),
+            instance_version_edit: String::new(),
+            instance_loader_edit: Loader::Fabric,
+            instance_loader_version_edit: String::new(),
+            instance_loader_required: false,
+            instance_selection: ImportSelection::default(),
+            modpack_input: String::new(),
+            modpack_plan: None,
+            modpack_error: None,
+            modpack_name_edit: String::new(),
+            import_rx: None,
+            import_busy: None,
+            import_progress: String::new(),
+            instance_message: None,
+            instance_pending_delete: None,
             sky,
             logo,
         }
@@ -628,6 +691,60 @@ impl NoirApp {
             || self.capes_rx.is_some()
             || self.local_create_rx.is_some()
             || self.local_process.as_ref().is_some_and(|p| p.is_running())
+            || self.import_rx.is_some()
+    }
+
+    /// The selected imported instance, if one is active.
+    fn selected_imported(&self) -> Option<ImportedInstance> {
+        let id = self.prefs.instance_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.imported_instances.iter().find(|item| item.id == id) {
+            return Some(found.clone());
+        }
+        instances::load_imported_instance(id).ok().flatten()
+    }
+
+    /// Folder that holds the active game files: an imported instance or the per-version folder.
+    fn active_game_dir(&self) -> PathBuf {
+        self.selected_imported()
+            .map(|instance| instance.dir)
+            .unwrap_or_else(|| config::instance_dir(&self.prefs.version))
+    }
+
+    /// Make an imported instance active and sync the saved version and loader to it.
+    fn apply_imported_selection(&mut self, id: &str) -> bool {
+        let Ok(Some(instance)) = instances::load_imported_instance(id) else {
+            return false;
+        };
+        set_loader(&mut self.prefs, instance.meta.loader);
+        self.prefs.version = instance.meta.mc_version.clone();
+        self.prefs.instance_id = instance.id.clone();
+        self.mods_installed.clear();
+        self.mods_installed_error = None;
+        self.mod_message = None;
+        if let Some(existing) = self
+            .imported_instances
+            .iter_mut()
+            .find(|item| item.id == instance.id)
+        {
+            *existing = instance;
+        } else {
+            self.imported_instances.push(instance);
+            self.imported_instances.sort_by(|a, b| {
+                a.meta
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.meta.name.to_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        true
+    }
+
+    fn select_imported(&mut self, id: &str) -> bool {
+        self.apply_imported_selection(id)
     }
 
     fn reset_account_data(&mut self) {
@@ -1070,6 +1187,60 @@ impl NoirApp {
                 Err(message) => self.local_message = Some((message, true)),
             }
         }
+
+        // Instance and modpack import messages.
+        let mut import_result: Option<Result<ImportedInstance, String>> = None;
+        if let Some(rx) = &self.import_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ImportMsg::Log(line)) => self.import_progress = line,
+                    Ok(ImportMsg::Finished(result)) => {
+                        import_result = Some(result);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if import_result.is_none() {
+                            import_result = Some(Err(
+                                "The import stopped unexpectedly. Check the source folder or file and try again."
+                                    .to_owned(),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(result) = import_result {
+            self.import_rx = None;
+            self.import_busy = None;
+            self.import_progress.clear();
+            match result {
+                Ok(instance) => {
+                    self.imported_instances = instances::load_imported_instances();
+                    self.apply_imported_selection(&instance.id);
+                    self.instance_message = Some((
+                        format!(
+                            "Imported `{}` (Minecraft {} · {}). It is now the selected instance. Press PLAY on Home to start it.",
+                            instance.meta.name,
+                            instance.meta.mc_version,
+                            instance.loader_display()
+                        ),
+                        false,
+                    ));
+                    self.instance_folder_plan = None;
+                    self.instance_folder_input.clear();
+                    self.instance_folder_error = None;
+                    self.instance_loader_required = false;
+                    self.modpack_plan = None;
+                    self.modpack_input.clear();
+                    self.modpack_error = None;
+                    self.modpack_name_edit.clear();
+                    self.instance_pending_delete = None;
+                }
+                Err(message) => self.instance_message = Some((message, true)),
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1215,6 +1386,30 @@ impl NoirApp {
         if self.launching || self.game_running {
             return;
         }
+        let imported = if self.prefs.instance_id.trim().is_empty() {
+            None
+        } else {
+            let id = self.prefs.instance_id.trim().to_owned();
+            match instances::load_imported_instance(&id) {
+                Ok(Some(instance)) => Some(instance),
+                Ok(None) => {
+                    let message = format!(
+                        "The selected imported instance `{id}` was not found. Open Instances and choose one, or choose a version on Versions."
+                    );
+                    self.launch_error = Some(message.clone());
+                    self.launch_log.clear();
+                    push_log(&mut self.launch_log, format!("Error: {message}"));
+                    return;
+                }
+                Err(error) => {
+                    let message = format!("Could not read imported instance `{id}`: {error:#}");
+                    self.launch_error = Some(message.clone());
+                    self.launch_log.clear();
+                    push_log(&mut self.launch_log, format!("Error: {message}"));
+                    return;
+                }
+            }
+        };
         let username = self.prefs.username.trim().to_owned();
         if let Err(error) = actions::validate_username(&username) {
             let message = error.to_string();
@@ -1238,7 +1433,10 @@ impl NoirApp {
             push_log(&mut self.launch_log, format!("Error: {message}"));
             return;
         }
-        let version = self.prefs.version.trim().to_owned();
+        let version = imported
+            .as_ref()
+            .map(|instance| instance.meta.mc_version.clone())
+            .unwrap_or_else(|| self.prefs.version.trim().to_owned());
         if version.is_empty() {
             let message = "Choose a Minecraft version first.";
             self.launch_error = Some(message.to_owned());
@@ -1246,17 +1444,43 @@ impl NoirApp {
             push_log(&mut self.launch_log, format!("Error: {message}"));
             return;
         }
-        let loader = active_loader(&self.prefs);
+        let loader = imported
+            .as_ref()
+            .map(|instance| instance.meta.loader)
+            .unwrap_or_else(|| active_loader(&self.prefs));
+        let loader_version = imported
+            .as_ref()
+            .and_then(|instance| instance.meta.loader_version.clone());
+        let game_dir = imported
+            .as_ref()
+            .map(|instance| instance.dir.clone())
+            .unwrap_or_else(|| config::instance_dir(&version));
+        let imported_name = imported.as_ref().map(|instance| instance.meta.name.clone());
+        // Imported instances keep their own mods and do not get the automatic FPS mods.
+        let loader_text = match &imported {
+            Some(instance) => instance.loader_display(),
+            None => loader_label(loader),
+        };
+        let is_imported = imported.is_some();
+        let mod_setup = if is_imported {
+            minecraft::ModSetup::BundledOnly
+        } else if loader.supports_mods() {
+            minecraft::ModSetup::Default
+        } else {
+            minecraft::ModSetup::None
+        };
 
         self.launching = true;
         self.launch_error = None;
         self.launch_log.clear();
         push_log(
             &mut self.launch_log,
-            format!(
-                "Preparing Minecraft {version} with {}...",
-                loader_label(loader)
-            ),
+            match &imported_name {
+                Some(name) => format!(
+                    "Preparing Minecraft {version} with {loader_text} for instance `{name}`..."
+                ),
+                None => format!("Preparing Minecraft {version} with {loader_text}..."),
+            },
         );
 
         let prefs = self.prefs.clone();
@@ -1273,7 +1497,6 @@ impl NoirApp {
             };
             let run = || -> Result<(), String> {
                 let memory = config::parse_memory(&prefs.memory).map_err(err_text)?;
-                let game_dir = config::instance_dir(&version);
                 fs::create_dir_all(&game_dir)
                     .map_err(|error| format!("Could not create {}: {error}", game_dir.display()))?;
                 log(&format!("Instance folder: {}", game_dir.display()));
@@ -1309,12 +1532,11 @@ impl NoirApp {
                 let client = config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
                 if prefs.debug_mode {
                     log(&format!(
-                        "Debug: game folder {}, memory {memory}, loader {}",
-                        game_dir.display(),
-                        loader_label(loader)
+                        "Debug: game folder {}, memory {memory}, loader {loader_text}",
+                        game_dir.display()
                     ));
                 }
-                if loader.supports_mods() && prefs.mod_auto_update {
+                if !is_imported && loader.supports_mods() && prefs.mod_auto_update {
                     match mods::update_all_mods(&client, &game_dir, &version, loader) {
                         Ok(updates) if updates.is_empty() => {
                             if prefs.debug_mode {
@@ -1354,7 +1576,8 @@ impl NoirApp {
                     &game_dir,
                     &version,
                     loader,
-                    loader.supports_mods(),
+                    loader_version.as_deref(),
+                    mod_setup,
                     &auth,
                     &memory,
                     server,
@@ -1406,7 +1629,28 @@ impl NoirApp {
         if self.launching || self.game_running {
             return;
         }
-        let version = self.prefs.version.trim().to_owned();
+        let imported = if self.prefs.instance_id.trim().is_empty() {
+            None
+        } else {
+            let id = self.prefs.instance_id.trim().to_owned();
+            match instances::load_imported_instance(&id) {
+                Ok(Some(found)) => Some(found),
+                Ok(None) => {
+                    self.launch_error = Some(format!(
+                        "The selected imported instance `{id}` was not found. Open Instances and choose one, or choose a version on Versions."
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    self.launch_error = Some(format!("Could not read imported instance: {error:#}"));
+                    return;
+                }
+            }
+        };
+        let version = imported
+            .as_ref()
+            .map(|instance| instance.meta.mc_version.clone())
+            .unwrap_or_else(|| self.prefs.version.trim().to_owned());
         if version.is_empty() {
             self.launch_error = Some("Choose a Minecraft version first.".to_owned());
             return;
@@ -1418,14 +1662,36 @@ impl NoirApp {
                 return;
             }
         };
-        let loader = active_loader(&self.prefs);
+        let loader = imported
+            .as_ref()
+            .map(|instance| instance.meta.loader)
+            .unwrap_or_else(|| active_loader(&self.prefs));
+        let loader_version = imported
+            .as_ref()
+            .and_then(|instance| instance.meta.loader_version.clone());
+        let game_dir = imported
+            .as_ref()
+            .map(|instance| instance.dir.clone())
+            .unwrap_or_else(|| config::instance_dir(&version));
+        let is_imported = imported.is_some();
+        let mod_setup = if is_imported {
+            minecraft::ModSetup::None
+        } else if loader.supports_mods() {
+            minecraft::ModSetup::Default
+        } else {
+            minecraft::ModSetup::None
+        };
+        let loader_text = match &imported {
+            Some(instance) => instance.loader_display(),
+            None => loader_label(loader),
+        };
         let prefs = self.prefs.clone();
         self.launching = true;
         self.launch_error = None;
         self.launch_log.clear();
         push_log(
             &mut self.launch_log,
-            format!("Repairing Minecraft {version} files ({}),", loader_label(loader)),
+            format!("Repairing Minecraft {version} files ({loader_text}),"),
         );
         let (tx, rx) = mpsc::channel();
         self.launch_rx = Some(rx);
@@ -1438,7 +1704,6 @@ impl NoirApp {
                 repaint_log.request_repaint();
             };
             let result = (|| -> Result<(), String> {
-                let game_dir = config::instance_dir(&version);
                 fs::create_dir_all(&game_dir)
                     .map_err(|error| format!("Could not create {}: {error}", game_dir.display()))?;
                 minecraft::clear_natives(&game_dir);
@@ -1451,7 +1716,8 @@ impl NoirApp {
                     &game_dir,
                     &version,
                     loader,
-                    loader.supports_mods(),
+                    loader_version.as_deref(),
+                    mod_setup,
                     &auth,
                     &memory,
                     None,
@@ -1551,7 +1817,7 @@ impl NoirApp {
         self.mod_installing = Some(format!("{title} {}", version.version_number));
         self.mod_message = None;
         let version_number = version.version_number.clone();
-        let dir = config::instance_dir(&self.prefs.version);
+        let dir = self.active_game_dir();
         let (tx, rx) = mpsc::channel();
         self.mod_install_rx = Some(rx);
         let repaint = ctx.clone();
@@ -1590,7 +1856,7 @@ impl NoirApp {
         };
         self.mod_installing = Some(format!("{title} (latest)"));
         self.mod_message = None;
-        let dir = config::instance_dir(&self.prefs.version);
+        let dir = self.active_game_dir();
         let mc_version = self.prefs.version.clone();
         let (tx, rx) = mpsc::channel();
         self.mod_install_rx = Some(rx);
@@ -1696,7 +1962,7 @@ impl NoirApp {
         };
         self.mod_installing = Some(label);
         self.mod_message = None;
-        let dir = config::instance_dir(&self.prefs.version);
+        let dir = self.active_game_dir();
         let mc_version = self.prefs.version.clone();
         let (tx, rx) = mpsc::channel();
         self.mod_install_rx = Some(rx);
@@ -1727,7 +1993,7 @@ impl NoirApp {
         }
         self.mod_installing = Some("Modrinth update check".to_owned());
         self.mod_message = None;
-        let dir = config::instance_dir(&self.prefs.version);
+        let dir = self.active_game_dir();
         let version = self.prefs.version.clone();
         let loader = active_loader(&self.prefs);
         let (tx, rx) = mpsc::channel();
@@ -1877,6 +2143,7 @@ impl NoirApp {
         for (tab, icon, label) in [
             (Tab::Home, NavIcon::Home, "Home"),
             (Tab::Versions, NavIcon::Versions, "Versions"),
+            (Tab::Instances, NavIcon::Instances, "Instances"),
             (Tab::AddMods, NavIcon::AddMods, "Add Mods"),
             (Tab::Mods, NavIcon::Mods, "Mods"),
             (Tab::Skins, NavIcon::Skins, "Skins"),
@@ -1890,6 +2157,18 @@ impl NoirApp {
             ui.add_space(4.0);
         }
 
+        let summary = match self.selected_imported() {
+            Some(instance) => format!(
+                "{} · {}",
+                truncate(&instance.meta.name, 16),
+                instance.meta.mc_version
+            ),
+            None => format!(
+                "Minecraft {} · {}",
+                self.prefs.version,
+                active_loader(&self.prefs).short()
+            ),
+        };
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(
                 RichText::new(format!("Noir Launcher v{}", env!("CARGO_PKG_VERSION")))
@@ -1897,15 +2176,7 @@ impl NoirApp {
                     .color(MUTED),
             );
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "Minecraft {} · {}",
-                    self.prefs.version,
-                    active_loader(&self.prefs).short()
-                ))
-                .size(11.5)
-                .color(MUTED),
-            );
+            ui.label(RichText::new(summary).size(11.5).color(MUTED));
             ui.add_space(10.0);
             let label = match &self.account {
                 Some(account) => config::account_label(account),
@@ -1931,6 +2202,7 @@ impl NoirApp {
             let title = match self.tab {
                 Tab::Home => "Home",
                 Tab::Versions => "Versions",
+                Tab::Instances => "Instances",
                 Tab::AddMods => "Add Mods",
                 Tab::Mods => "Mods",
                 Tab::Skins => "Skins",
@@ -1965,45 +2237,93 @@ impl NoirApp {
         ui.add_space(16.0);
 
         let mut open_versions = false;
+        let mut open_instances = false;
+        let selected_instance = self.selected_imported();
         ui.columns(3, |cols| {
             card(&mut cols[0], |ui| {
-                section_label(ui, "GAME VERSION");
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(&self.prefs.version)
-                        .size(22.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Needs Java {} or newer",
-                        minecraft::required_java_for(&self.prefs.version)
-                    ))
-                    .size(12.0)
-                    .color(MUTED),
-                );
-                ui.add_space(8.0);
-                let current = active_loader(&self.prefs);
-                egui::ComboBox::from_id_salt("home_loader")
-                    .selected_text(current.label())
-                    .width(242.0)
-                    .show_ui(ui, |ui| {
-                        for option in Loader::ALL {
-                            if ui.selectable_label(current == option, option.label()).clicked() {
-                                set_loader(&mut self.prefs, option);
-                            }
-                        }
-                    });
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Fabric, Quilt, Forge, and NeoForge install from their official sources. Add mods on the Add Mods page.")
+                if let Some(instance) = &selected_instance {
+                    section_label(ui, "SELECTED INSTANCE");
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(truncate(&instance.meta.name, 26))
+                            .size(21.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Minecraft {} · {}",
+                            instance.meta.mc_version,
+                            instance.loader_display()
+                        ))
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Imported from {}. Its own mods, configs, and saves are used.",
+                            instance.meta.source.to_lowercase()
+                        ))
                         .size(11.5)
                         .color(MUTED),
-                );
-                ui.add_space(8.0);
-                if secondary_button(ui, "Choose version") {
-                    open_versions = true;
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if secondary_button(ui, "Manage instances") {
+                            open_instances = true;
+                        }
+                        if secondary_button(ui, "Choose version") {
+                            open_versions = true;
+                        }
+                    });
+                } else {
+                    section_label(ui, "GAME VERSION");
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&self.prefs.version)
+                            .size(22.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Needs Java {} or newer",
+                            minecraft::required_java_for(&self.prefs.version)
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    let current = active_loader(&self.prefs);
+                    egui::ComboBox::from_id_salt("home_loader")
+                        .selected_text(current.label())
+                        .width(242.0)
+                        .show_ui(ui, |ui| {
+                            for option in Loader::ALL {
+                                if ui
+                                    .selectable_label(current == option, option.label())
+                                    .clicked()
+                                    && current != option
+                                {
+                                    set_loader(&mut self.prefs, option);
+                                }
+                            }
+                        });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Fabric, Quilt, Forge, and NeoForge install from their official sources. Add mods on the Add Mods page.")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if secondary_button(ui, "Choose version") {
+                            open_versions = true;
+                        }
+                        if secondary_button(ui, "Import instance") {
+                            open_instances = true;
+                        }
+                    });
                 }
             });
 
@@ -2069,6 +2389,9 @@ impl NoirApp {
         if open_versions {
             self.tab = Tab::Versions;
         }
+        if open_instances {
+            self.tab = Tab::Instances;
+        }
 
         let mut copy_log = false;
         let mut open_folder = false;
@@ -2109,7 +2432,7 @@ impl NoirApp {
             ui.ctx().copy_text(text);
         }
         if open_folder {
-            open_path(&config::instance_dir(&self.prefs.version));
+            open_path(&self.active_game_dir());
         }
 
         ui.add_space(14.0);
@@ -2238,7 +2561,16 @@ impl NoirApp {
             TEXT,
         );
         let loader = active_loader(&self.prefs);
-        let line = format!("{} · {}", self.prefs.version, loader_label(loader));
+        let selected_instance = self.selected_imported();
+        let line = match &selected_instance {
+            Some(instance) => format!(
+                "{} · Minecraft {} · {}",
+                truncate(&instance.meta.name, 24),
+                instance.meta.mc_version,
+                instance.loader_display()
+            ),
+            None => format!("{} · {}", self.prefs.version, loader_label(loader)),
+        };
         painter.text(
             Pos2::new(left, rect.top() + if compact { 102.0 } else { 112.0 }),
             Align2::LEFT_TOP,
@@ -2250,12 +2582,16 @@ impl NoirApp {
         // Feature pills.
         let mut pill_x = left;
         let pill_y = rect.top() + if compact { 144.0 } else { 154.0 };
-        let mut chips: Vec<(String, Color32)> = vec![(
+        let mut chips: Vec<(String, Color32)> = Vec::new();
+        if selected_instance.is_some() {
+            chips.push(("INSTANCE".to_owned(), CYAN));
+        }
+        chips.push((
             version_type_for_pill(&self.prefs.version),
             ACCENT_HOVER,
-        )];
-        if loader.installs_fps_mods() {
-            chips.push(("FPS MODS".to_owned(), GREEN));
+        ));
+        if loader.installs_fps_mods() && selected_instance.is_none() {
+            chips.push(("MODS".to_owned(), GREEN));
             chips.push(("COSMETICS".to_owned(), CYAN));
         } else if loader.supports_mods() {
             chips.push((loader.short().to_uppercase(), ACCENT_HOVER));
@@ -2325,11 +2661,14 @@ impl NoirApp {
         painter.text(
             Pos2::new(play_rect.center().x, play_rect.bottom() + 12.0),
             Align2::CENTER_TOP,
-            format!(
-                "Minecraft {} · {}",
-                self.prefs.version,
-                loader.short()
-            ),
+            match &selected_instance {
+                Some(instance) => format!(
+                    "{} · {}",
+                    truncate(&instance.meta.name, 22),
+                    instance.loader_display()
+                ),
+                None => format!("Minecraft {} · {}", self.prefs.version, loader.short()),
+            },
             FontId::proportional(12.5),
             MUTED,
         );
@@ -2471,6 +2810,7 @@ impl NoirApp {
                     });
                 if let Some(id) = chosen {
                     self.prefs.version = id;
+                    self.prefs.instance_id.clear();
                 }
             }
         }
@@ -2719,7 +3059,7 @@ impl NoirApp {
     // -----------------------------------------------------------------------
 
     fn sync_installed_mods(&mut self) {
-        let dir = config::instance_dir(&self.prefs.version);
+        let dir = self.active_game_dir();
         match mods::installed_mods(&dir) {
             Ok(list) => {
                 self.mods_installed = list;
@@ -2779,6 +3119,747 @@ impl NoirApp {
         if let Some(busy) = self.mod_installing.clone() {
             loading(ui, &format!("Working on {busy}..."));
             ui.add_space(10.0);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Instances and modpacks page
+    // -----------------------------------------------------------------------
+
+    fn check_instance_folder(&mut self) {
+        self.instance_folder_plan = None;
+        self.instance_folder_error = None;
+        let raw = self.instance_folder_input.trim().to_owned();
+        if raw.is_empty() {
+            self.instance_folder_error = Some("Choose an instance folder first.".to_owned());
+            return;
+        }
+        match instances::detect_folder(&PathBuf::from(&raw)) {
+            Ok(plan) => {
+                self.instance_name_edit = plan.name.clone();
+                self.instance_version_edit = plan.mc_version.clone().unwrap_or_default();
+                self.instance_loader_edit = plan.loader.unwrap_or(Loader::Vanilla);
+                self.instance_loader_version_edit = plan.loader_version.clone().unwrap_or_default();
+                self.instance_loader_required = plan.loader.is_none() && plan.mod_count > 0;
+                self.instance_selection = ImportSelection::default();
+                if self.instance_loader_required {
+                    self.instance_folder_error = Some(format!(
+                        "No mod loader was detected, but this folder has {} mod(s). Choose the loader for them (Fabric, Quilt, Forge, or NeoForge), or turn off Mods.",
+                        plan.mod_count
+                    ));
+                } else if !plan.has_folder_files() {
+                    self.instance_folder_error = Some(format!(
+                        "No Minecraft files were found in {}. Choose the .minecraft folder or the instance folder that holds mods, config, saves, or options.txt.",
+                        plan.root.display()
+                    ));
+                }
+                self.instance_folder_plan = Some(plan);
+            }
+            Err(error) => {
+                self.instance_loader_required = false;
+                self.instance_folder_error = Some(err_text(error));
+            }
+        }
+    }
+
+    /// Pick a loader for a folder import; a version detected for another loader is cleared.
+    fn pick_instance_loader(&mut self, option: Loader) {
+        if self.instance_loader_edit == option {
+            return;
+        }
+        self.instance_loader_edit = option;
+        self.instance_loader_version_edit.clear();
+        // Mods with no detected loader still need a real loader. Picking Vanilla again
+        // restores that rule, so the import button stays off while Mods is checked.
+        let mods_need_loader = self
+            .instance_folder_plan
+            .as_ref()
+            .is_some_and(|plan| plan.loader.is_none() && plan.mod_count > 0);
+        self.instance_loader_required = mods_need_loader && option == Loader::Vanilla;
+        let error_about_loader = self
+            .instance_folder_error
+            .as_deref()
+            .is_some_and(|message| message.starts_with("No mod loader was detected"));
+        if self.instance_loader_required {
+            if !error_about_loader {
+                if let Some(plan) = &self.instance_folder_plan {
+                    self.instance_folder_error = Some(format!(
+                        "No mod loader was detected, but this folder has {} mod(s). Choose the loader for them (Fabric, Quilt, Forge, or NeoForge), or turn off Mods.",
+                        plan.mod_count
+                    ));
+                }
+            }
+        } else if error_about_loader {
+            self.instance_folder_error = None;
+        }
+    }
+
+    fn check_modpack(&mut self) {
+        self.modpack_plan = None;
+        self.modpack_error = None;
+        let raw = self.modpack_input.trim().to_owned();
+        if raw.is_empty() {
+            self.modpack_error = Some("Choose a modpack file (.mrpack or .zip) first.".to_owned());
+            return;
+        }
+        match instances::detect_archive(&PathBuf::from(&raw)) {
+            Ok(plan) => {
+                self.modpack_name_edit = plan.name.clone();
+                self.modpack_plan = Some(plan);
+            }
+            Err(error) => self.modpack_error = Some(err_text(error)),
+        }
+    }
+
+    fn start_import_folder(&mut self, ctx: &egui::Context) {
+        if self.import_rx.is_some() {
+            return;
+        }
+        let Some(plan) = self.instance_folder_plan.clone() else {
+            return;
+        };
+        if self.instance_loader_required && self.instance_selection.mods {
+            self.instance_message = Some((
+                "No mod loader was detected for this folder. Choose Fabric, Quilt, Forge, or NeoForge, or turn off Mods before import."
+                    .to_owned(),
+                true,
+            ));
+            return;
+        }
+        let options = FolderOptions {
+            name: self.instance_name_edit.trim().to_owned(),
+            mc_version: self.instance_version_edit.trim().to_owned(),
+            loader: self.instance_loader_edit,
+            loader_version: Some(self.instance_loader_version_edit.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            selection: self.instance_selection.clone(),
+        };
+        self.instance_message = None;
+        self.instance_pending_delete = None;
+        self.import_busy = Some(format!("Importing folder {}", plan.source.display()));
+        self.import_progress = "Copying files...".to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.import_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let log_tx = tx.clone();
+            let log_repaint = repaint.clone();
+            let log = move |line: &str| {
+                let _ = log_tx.send(ImportMsg::Log(line.to_owned()));
+                log_repaint.request_repaint();
+            };
+            let result = instances::import_folder(&plan.source, &options, Some(&log)).map_err(err_text);
+            let _ = tx.send(ImportMsg::Finished(result));
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_import_modpack(&mut self, ctx: &egui::Context) {
+        if self.import_rx.is_some() {
+            return;
+        }
+        let Some(plan) = self.modpack_plan.clone() else {
+            return;
+        };
+        let name = self.modpack_name_edit.trim().to_owned();
+        if name.is_empty() {
+            self.instance_message = Some(("Enter a name for the imported modpack.".to_owned(), true));
+            return;
+        }
+        if plan.kind == ImportKind::CurseForge && !curseforge::has_key() {
+            self.instance_message = Some((
+                format!(
+                    "CurseForge modpacks need a free CurseForge API key. Add it in Settings first (get one at {}).",
+                    curseforge::KEY_URL
+                ),
+                true,
+            ));
+            return;
+        }
+        self.instance_message = None;
+        self.instance_pending_delete = None;
+        self.import_busy = Some(format!("Importing modpack {}", plan.source.display()));
+        self.import_progress = "Opening modpack...".to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.import_rx = Some(rx);
+        let repaint = ctx.clone();
+        thread::spawn(move || {
+            let log_tx = tx.clone();
+            let log_repaint = repaint.clone();
+            let log = move |line: &str| {
+                let _ = log_tx.send(ImportMsg::Log(line.to_owned()));
+                log_repaint.request_repaint();
+            };
+            let result = (|| -> Result<ImportedInstance, String> {
+                let client =
+                    config::build_http_client(Duration::from_secs(180)).map_err(err_text)?;
+                instances::import_archive(&client, &plan.source, Some(name.as_str()), Some(&log))
+                    .map_err(err_text)
+            })();
+            let _ = tx.send(ImportMsg::Finished(result));
+            repaint.request_repaint();
+        });
+    }
+
+    fn instances_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        heading(
+            ui,
+            "Instances & modpacks",
+            "Import an existing Minecraft instance folder or a modpack file. Imported instances keep their own Minecraft version, loader, mods, configs, and saves, and the source folder is not changed.",
+        );
+
+        let mut open_settings = false;
+        if let Some((message, is_error)) = self.instance_message.clone() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(message)
+                        .size(13.0)
+                        .color(if is_error { RED } else { GREEN }),
+                );
+                if is_error {
+                    ui.label(
+                        RichText::new("Check the path, the Minecraft version and loader, and your internet connection or CurseForge key, then try again.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                }
+            });
+            ui.add_space(12.0);
+        }
+        if let Some(busy) = self.import_busy.clone() {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(16.0));
+                    ui.label(RichText::new(busy).size(13.5).strong().color(TEXT));
+                });
+                if !self.import_progress.is_empty() {
+                    ui.label(RichText::new(&self.import_progress).size(12.0).color(MUTED));
+                }
+            });
+            ui.add_space(12.0);
+        }
+
+        // Folder import card.
+        let mut choose_folder = false;
+        let mut check_folder = false;
+        let mut import_folder_now = false;
+        let folder_plan = self.instance_folder_plan.clone();
+        card(ui, |ui| {
+            section_label(ui, "ADD A MINECRAFT INSTANCE");
+            ui.label(
+                RichText::new("Choose a .minecraft folder or a launcher instance folder (Prism, MultiMC, CurseForge, Modrinth, or another launcher). The launcher reads mods, config, saves, options, and launcher metadata to find the Minecraft version and loader.")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            let mut plan_valid = folder_plan.is_some();
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.instance_folder_input)
+                        .hint_text("Path to the Minecraft instance folder")
+                        .desired_width(380.0),
+                );
+                if response.changed() {
+                    self.instance_folder_plan = None;
+                    self.instance_folder_error = None;
+                    self.instance_loader_required = false;
+                    plan_valid = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    check_folder = true;
+                }
+                if secondary_button(ui, "Choose folder") {
+                    choose_folder = true;
+                }
+                if secondary_button(ui, "Check folder") {
+                    check_folder = true;
+                }
+            });
+            if let Some(error) = &self.instance_folder_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).size(12.5).color(RED));
+            }
+            if plan_valid {
+                if let Some(plan) = &folder_plan {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("Found Minecraft files in {}", plan.root.display()))
+                            .size(12.0)
+                            .color(CYAN),
+                    );
+                    for note in &plan.notes {
+                        ui.label(RichText::new(format!("- {note}")).size(11.5).color(MUTED));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Name").color(MUTED).size(13.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.instance_name_edit)
+                                .hint_text("Instance name")
+                                .desired_width(220.0),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Minecraft version").color(MUTED).size(13.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.instance_version_edit)
+                                .hint_text("1.20.1")
+                                .desired_width(100.0),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Loader").color(MUTED).size(13.0));
+                        let current = self.instance_loader_edit;
+                        egui::ComboBox::from_id_salt("import_loader")
+                            .selected_text(current.short())
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for option in Loader::ALL {
+                                    if ui
+                                        .selectable_label(current == option, option.label())
+                                        .clicked()
+                                    {
+                                        self.pick_instance_loader(option);
+                                    }
+                                }
+                            });
+                        if current != Loader::Vanilla {
+                            ui.label(RichText::new("Loader version").color(MUTED).size(13.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.instance_loader_version_edit)
+                                    .hint_text("newest if empty")
+                                    .desired_width(120.0),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Files to import").size(12.0).strong().color(TEXT));
+                    if plan.has_folder_files() {
+                        ui.horizontal_wrapped(|ui| {
+                            if plan.mod_count > 0 {
+                                ui.checkbox(
+                                    &mut self.instance_selection.mods,
+                                    format!("Mods ({})", plan.mod_count),
+                                );
+                            }
+                            if plan.config_files > 0 {
+                                ui.checkbox(
+                                    &mut self.instance_selection.config,
+                                    format!("Configs ({})", plan.config_files),
+                                );
+                            }
+                            if plan.saves > 0 {
+                                ui.checkbox(
+                                    &mut self.instance_selection.saves,
+                                    format!("Worlds ({})", plan.saves),
+                                );
+                            }
+                            if plan.resource_packs > 0 {
+                                ui.checkbox(
+                                    &mut self.instance_selection.resource_packs,
+                                    format!("Resource packs ({})", plan.resource_packs),
+                                );
+                            }
+                            if plan.shader_packs > 0 {
+                                ui.checkbox(
+                                    &mut self.instance_selection.shader_packs,
+                                    format!("Shader packs ({})", plan.shader_packs),
+                                );
+                            }
+                            if plan.script_files > 0 {
+                                ui.checkbox(
+                                    &mut self.instance_selection.scripts,
+                                    format!("Scripts & custom configs ({})", plan.script_files),
+                                );
+                            }
+                            if plan.has_options {
+                                ui.checkbox(&mut self.instance_selection.options, "Options & key binds");
+                            }
+                            if plan.has_servers {
+                                ui.checkbox(&mut self.instance_selection.servers, "Server list");
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("No mods, configs, saves, options, or other importable files were found.")
+                                .size(12.0)
+                                .color(AMBER),
+                        );
+                    }
+                    ui.label(
+                        RichText::new("Libraries, game files, logs, crash reports, and screenshots are not copied. Imported files are copied into a new folder; the source stays as it is.")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    let can_import = plan.has_folder_files()
+                        && !self.instance_name_edit.trim().is_empty()
+                        && !self.instance_version_edit.trim().is_empty()
+                        && self.instance_selection.any()
+                        && !(self.instance_loader_required && self.instance_selection.mods)
+                        && self.import_rx.is_none();
+                    if primary_button_enabled(ui, "Import instance", can_import) {
+                        import_folder_now = true;
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        // Modpack import card.
+        let mut choose_file = false;
+        let mut check_file = false;
+        let mut import_modpack_now = false;
+        let modpack_plan = self.modpack_plan.clone();
+        card(ui, |ui| {
+            section_label(ui, "ADD A MODPACK FILE");
+            ui.label(
+                RichText::new("Choose a Modrinth modpack (.mrpack) or a CurseForge modpack zip. Modrinth files download from their official links and pass SHA-512 or SHA-1 checks. CurseForge zips need a free API key.")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_space(6.0);
+            let mut plan_valid = modpack_plan.is_some();
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.modpack_input)
+                        .hint_text("Path to a .mrpack or CurseForge .zip file")
+                        .desired_width(380.0),
+                );
+                if response.changed() {
+                    self.modpack_plan = None;
+                    self.modpack_error = None;
+                    plan_valid = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    check_file = true;
+                }
+                if secondary_button(ui, "Choose file") {
+                    choose_file = true;
+                }
+                if secondary_button(ui, "Check file") {
+                    check_file = true;
+                }
+            });
+            if let Some(error) = &self.modpack_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).size(12.5).color(RED));
+            }
+            if plan_valid {
+                if let Some(plan) = &modpack_plan {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}: {}", plan.kind.label(), plan.name))
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        if let Some(version) = &plan.pack_version {
+                            pill(ui, version, ACCENT_HOVER);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Minecraft {} · {} · {} file(s) to download · {} override file(s)",
+                            plan.mc_version.clone().unwrap_or_else(|| "unknown".to_owned()),
+                            match (plan.loader.unwrap_or(Loader::Vanilla), plan.loader_version.as_deref()) {
+                                (Loader::Vanilla, _) => "Vanilla".to_owned(),
+                                (loader, Some(version)) => format!("{} {version}", loader.short()),
+                                (loader, None) => loader.short().to_owned(),
+                            },
+                            plan.pack_files,
+                            plan.override_files
+                        ))
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                    for note in &plan.notes {
+                        ui.label(RichText::new(format!("- {note}")).size(11.5).color(MUTED));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Name").color(MUTED).size(13.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.modpack_name_edit)
+                                .hint_text("Modpack instance name")
+                                .desired_width(240.0),
+                        );
+                    });
+                    let needs_key = plan.kind == ImportKind::CurseForge && !curseforge::has_key();
+                    if needs_key {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "A free CurseForge API key is needed to download this pack. Get one at {} and save it in Settings.",
+                                curseforge::KEY_URL
+                            ))
+                            .size(12.0)
+                            .color(AMBER),
+                        );
+                        if secondary_button(ui, "Open Settings") {
+                            open_settings = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let has_content = plan.pack_files + plan.override_files > 0;
+                    let can_import = has_content
+                        && !self.modpack_name_edit.trim().is_empty()
+                        && self.import_rx.is_none()
+                        && !needs_key;
+                    if primary_button_enabled(ui, "Import modpack", can_import) {
+                        import_modpack_now = true;
+                    }
+                    if !has_content {
+                        ui.label(
+                            RichText::new("This modpack has no files to download and no overrides.")
+                                .size(12.0)
+                                .color(AMBER),
+                        );
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        // Imported instance list.
+        let mut refresh_instances = false;
+        let mut use_default = false;
+        let mut select_action: Option<String> = None;
+        let mut mods_action: Option<String> = None;
+        let mut open_dir_action: Option<String> = None;
+        let mut request_delete: Option<String> = None;
+        let mut cancel_delete = false;
+        let has_imported = !self.imported_instances.is_empty();
+        let selected_id = self.prefs.instance_id.clone();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "IMPORTED INSTANCES");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Refresh") {
+                        refresh_instances = true;
+                    }
+                    if !selected_id.is_empty() && secondary_button(ui, "Use normal version") {
+                        use_default = true;
+                    }
+                });
+            });
+            if !has_imported {
+                ui.label(
+                    RichText::new("No imported instances yet. Choose a Minecraft instance folder or a modpack file above.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Select an imported instance to play it, manage its mods, open its folder, or delete its copied files (the source folder stays).")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+        });
+        for instance in self.imported_instances.clone() {
+            let active = selected_id == instance.id;
+            let pending = self.instance_pending_delete.as_deref() == Some(instance.id.as_str());
+            let mod_count = instance.mod_count();
+            let meta_line = format!(
+                "Minecraft {} · {} · {} mod(s) · {}",
+                instance.meta.mc_version,
+                instance.loader_display(),
+                mod_count,
+                instance.meta.source
+            );
+            let pack_line = instance.meta.pack_version.as_ref().map(|version| format!("Pack version {version}"));
+            let imported_line = if instance.meta.imported.is_empty() {
+                None
+            } else {
+                Some(format!("Imported: {}", instance.meta.imported.join(", ")))
+            };
+            let id = instance.id.clone();
+            ui.add_space(8.0);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&instance.meta.name)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            if active {
+                                pill(ui, "SELECTED", GREEN);
+                            }
+                            pill(ui, instance.meta.loader.short(), ACCENT_HOVER);
+                        });
+                        ui.label(RichText::new(meta_line).size(12.5).color(MUTED));
+                        if let Some(line) = &pack_line {
+                            ui.label(RichText::new(line).size(11.5).color(MUTED));
+                        }
+                        if let Some(line) = &imported_line {
+                            ui.label(RichText::new(line).size(11.5).color(MUTED));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(instance.dir.display().to_string())
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pending {
+                            if small_button(ui, "Confirm delete") {
+                                request_delete = Some(id.clone());
+                            }
+                            if small_button(ui, "Cancel") {
+                                cancel_delete = true;
+                            }
+                        } else {
+                            if small_button(ui, "Delete") {
+                                request_delete = Some(id.clone());
+                            }
+                            if small_button(ui, "Open folder") {
+                                open_dir_action = Some(id.clone());
+                            }
+                            if small_button(ui, "Mods") {
+                                mods_action = Some(id.clone());
+                            }
+                            if active {
+                                primary_button_enabled(ui, "Selected", false);
+                            } else if primary_button(ui, "Use") {
+                                select_action = Some(id.clone());
+                            }
+                        }
+                    });
+                });
+            });
+        }
+
+        if refresh_instances {
+            self.imported_instances = instances::load_imported_instances();
+        }
+        if use_default {
+            self.prefs.instance_id.clear();
+            self.mods_installed.clear();
+            self.mods_installed_error = None;
+            self.instance_message = Some((
+                "Using the normal per-version instance. Choose an imported instance to switch back.".to_owned(),
+                false,
+            ));
+        }
+        if cancel_delete {
+            self.instance_pending_delete = None;
+        }
+        if let Some(id) = request_delete {
+            if self.instance_pending_delete.as_deref() == Some(id.as_str()) {
+                let is_active = self.prefs.instance_id == id;
+                if is_active && (self.launching || self.game_running) {
+                    self.instance_message = Some((
+                        "Close Minecraft before you delete the active imported instance.".to_owned(),
+                        true,
+                    ));
+                    self.instance_pending_delete = None;
+                } else {
+                    match instances::delete_imported_instance(&id) {
+                        Ok(()) => {
+                            if is_active {
+                                self.prefs.instance_id.clear();
+                                self.mods_installed.clear();
+                                self.mods_installed_error = None;
+                            }
+                            self.imported_instances = instances::load_imported_instances();
+                            self.instance_pending_delete = None;
+                            self.instance_message = Some((
+                                format!("Deleted imported instance `{id}` and its copied files."),
+                                false,
+                            ));
+                        }
+                        Err(error) => {
+                            self.instance_message = Some((err_text(error), true));
+                            self.instance_pending_delete = None;
+                        }
+                    }
+                }
+            } else {
+                self.instance_pending_delete = Some(id);
+            }
+        }
+
+        let by_id = |instances: &[ImportedInstance], id: &str| -> Option<ImportedInstance> {
+            instances.iter().find(|item| item.id == id).cloned()
+        };
+        if let Some(id) = select_action {
+            let label = by_id(&self.imported_instances, &id)
+                .map(|instance| instance.meta.name)
+                .unwrap_or_else(|| id.clone());
+            if self.select_imported(&id) {
+                self.instance_message = Some((
+                    format!("Selected `{label}`. Press PLAY on Home to start it."),
+                    false,
+                ));
+                self.tab = Tab::Home;
+            }
+        }
+        if let Some(id) = mods_action {
+            if self.select_imported(&id) {
+                self.mods_tab = ModsTab::Installed;
+                self.tab = Tab::Mods;
+            }
+        }
+        if let Some(id) = open_dir_action {
+            if let Some(instance) = by_id(&self.imported_instances, &id) {
+                open_path(&instance.dir);
+            }
+        }
+
+        if choose_folder {
+            match pick_dialog(PickKind::Folder) {
+                Ok(Some(path)) => {
+                    self.instance_folder_input = path.display().to_string();
+                    self.instance_message = None;
+                    self.check_instance_folder();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.instance_folder_error = Some(format!(
+                        "Could not open the folder picker ({error}). Type the folder path in the box instead."
+                    ));
+                }
+            }
+        }
+        if check_folder {
+            self.instance_message = None;
+            self.check_instance_folder();
+        }
+        if choose_file {
+            match pick_dialog(PickKind::File) {
+                Ok(Some(path)) => {
+                    self.modpack_input = path.display().to_string();
+                    self.instance_message = None;
+                    self.check_modpack();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.modpack_error = Some(format!(
+                        "Could not open the file picker ({error}). Type the modpack path in the box instead."
+                    ));
+                }
+            }
+        }
+        if check_file {
+            self.instance_message = None;
+            self.check_modpack();
+        }
+        if import_folder_now {
+            self.start_import_folder(ctx);
+        }
+        if import_modpack_now {
+            self.start_import_modpack(ctx);
+        }
+        if open_settings {
+            self.tab = Tab::Settings;
         }
     }
 
@@ -3348,7 +4429,8 @@ impl NoirApp {
     }
 
     fn mods_installed_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let instance = config::instance_dir(&self.prefs.version);
+        let instance = self.active_game_dir();
+        let imported_active = self.selected_imported().is_some();
         let mut toggle: Option<(String, bool)> = None;
         let mut remove: Option<String> = None;
         let mut add_local = false;
@@ -3403,14 +4485,13 @@ impl NoirApp {
             return;
         }
         if self.mods_installed.is_empty() {
+            let empty_text = if imported_active {
+                "No mods in this imported instance yet. Add your own .jar above, or open the Add Mods page to install mods from Modrinth or CurseForge."
+            } else {
+                "No mods in this instance yet. Press PLAY with Fabric or Quilt to install the automatic mods, or open the Add Mods page to install mods from Modrinth or CurseForge."
+            };
             card(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "No mods in this instance yet. Press PLAY with Fabric or Quilt to install the FPS mods, or open the Add Mods page to install mods from Modrinth or CurseForge.",
-                    )
-                    .size(13.0)
-                    .color(MUTED),
-                );
+                ui.label(RichText::new(empty_text).size(13.0).color(MUTED));
             });
         } else {
             for item in &self.mods_installed {
@@ -3502,7 +4583,7 @@ impl NoirApp {
     }
 
     fn mods_profiles_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let instance = config::instance_dir(&self.prefs.version);
+        let instance = self.active_game_dir();
         let mut save_profile = false;
         let mut import_code = false;
         let mut apply: Option<String> = None;
@@ -4371,6 +5452,7 @@ impl NoirApp {
             "Settings",
             "Link the launcher to your Noir account, set the web panel address, and see where files live.",
         );
+        let selected_instance = self.selected_imported();
 
         let mut do_start_link = false;
         let mut do_cancel_link = false;
@@ -4515,12 +5597,24 @@ impl NoirApp {
                     .width(230.0)
                     .show_ui(ui, |ui| {
                         for option in Loader::ALL {
-                            if ui.selectable_label(current == option, option.label()).clicked() {
+                            if ui.selectable_label(current == option, option.label()).clicked()
+                                && current != option
+                            {
                                 set_loader(&mut self.prefs, option);
                             }
                         }
                     });
             });
+            if let Some(instance) = &selected_instance {
+                ui.label(
+                    RichText::new(format!(
+                        "Imported instance active: {}. Changing the version or loader switches to the normal per-version instance.",
+                        instance.meta.name
+                    ))
+                    .size(11.5)
+                    .color(CYAN),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Window size").color(MUTED).size(13.0));
@@ -4568,7 +5662,7 @@ impl NoirApp {
                             }
                         }
                     });
-                if secondary_button(ui, "Apply to this version") {
+                if secondary_button(ui, "Apply to this instance") {
                     do_apply_fps = true;
                 }
             });
@@ -4697,16 +5791,16 @@ impl NoirApp {
                 "Instances folder",
                 &config::noir_root().join("instances").display().to_string(),
             );
-            let version_dir = config::instance_dir(&self.prefs.version);
-            path_row(ui, "This version", &version_dir.display().to_string());
+            let active_dir = self.active_game_dir();
+            path_row(ui, "Active instance", &active_dir.display().to_string());
             path_row(
                 ui,
                 "Cosmetic config",
-                &config::cosmetics_path(&version_dir).display().to_string(),
+                &config::cosmetics_path(&active_dir).display().to_string(),
             );
             path_row(ui, "Account file", &config::account_path().display().to_string());
             ui.label(
-                RichText::new("Each Minecraft version gets its own instance folder. Set NOIR_HOME to move everything.")
+                RichText::new("Each Minecraft version gets its own folder, and imported instances live under instances/imported. Set NOIR_HOME to move everything.")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -4775,7 +5869,7 @@ impl NoirApp {
             if version.is_empty() {
                 self.settings_message = Some(("Choose a Minecraft version first.".to_owned(), true));
             } else {
-                let game_dir = config::instance_dir(&version);
+                let game_dir = self.active_game_dir();
                 match crate::optimize::apply_options_preset(&game_dir, &version, preset) {
                     Ok(path) => {
                         self.settings_message = Some((
@@ -4872,6 +5966,7 @@ impl NoirApp {
                     .show(ui, |ui| match self.tab {
                         Tab::Home => self.play_page(ui, ctx),
                         Tab::Versions => self.versions_page(ui, ctx),
+                        Tab::Instances => self.instances_page(ui, ctx),
                         Tab::AddMods => self.add_mods_page(ui, ctx),
                         Tab::Mods => self.mods_page(ui, ctx),
                         Tab::Skins => self.skins_page(ui, ctx),
@@ -5042,6 +6137,7 @@ fn draw_brand(ui: &mut egui::Ui, logo: Option<&egui::TextureHandle>) {
 enum NavIcon {
     Home,
     Versions,
+    Instances,
     AddMods,
     Mods,
     Skins,
@@ -5076,6 +6172,17 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, color: Color32, icon: NavIcon
                     egui::StrokeKind::Middle,
                 );
             }
+        }
+        NavIcon::Instances => {
+            let folder = vec![
+                c + Vec2::new(-7.5, -5.8),
+                c + Vec2::new(-2.7, -5.8),
+                c + Vec2::new(-1.7, -3.6),
+                c + Vec2::new(7.5, -3.6),
+                c + Vec2::new(7.5, 6.5),
+                c + Vec2::new(-7.5, 6.5),
+            ];
+            painter.add(egui::Shape::closed_line(folder, s));
         }
         NavIcon::AddMods => {
             painter.rect_stroke(
@@ -5814,6 +6921,137 @@ fn launch_error_tips(version: &str) -> Vec<String> {
     ]
 }
 
+#[derive(Clone, Copy)]
+enum PickKind {
+    Folder,
+    File,
+}
+
+/// Open the native folder or file picker. Returns `Ok(None)` when the user cancels.
+fn pick_dialog(kind: PickKind) -> std::result::Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let body = match kind {
+            PickKind::Folder => {
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Choose a Minecraft instance folder'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }"
+            }
+            PickKind::File => {
+                "$d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Choose a modpack file'; $d.Filter = 'Modpacks (*.mrpack;*.zip)|*.mrpack;*.zip|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }"
+            }
+        };
+        let script = format!("Add-Type -AssemblyName System.Windows.Forms; {body}");
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if stderr.is_empty() {
+                "PowerShell could not open the dialog".to_owned()
+            } else {
+                stderr
+            });
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok(if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = match kind {
+            PickKind::Folder => "POSIX path of (choose folder with prompt \"Choose a Minecraft instance folder\")",
+            PickKind::File => "POSIX path of (choose file with prompt \"Choose a modpack file\")",
+        };
+        let output = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("User canceled") || stderr.contains("-128") {
+                return Ok(None);
+            }
+            return Err(stderr.trim().to_owned());
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok(if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        });
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let (program, args): (&str, Vec<String>) = match kind {
+            PickKind::Folder => (
+                "zenity",
+                vec![
+                    "--file-selection".to_owned(),
+                    "--directory".to_owned(),
+                    "--title=Choose a Minecraft instance folder".to_owned(),
+                ],
+            ),
+            PickKind::File => (
+                "zenity",
+                vec![
+                    "--file-selection".to_owned(),
+                    "--title=Choose a modpack file".to_owned(),
+                    "--file-filter=Modpacks | *.mrpack *.zip".to_owned(),
+                ],
+            ),
+        };
+        let run = std::process::Command::new(program).args(&args).output();
+        let output = match run {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let kdialog_args: Vec<String> = match kind {
+                    PickKind::Folder => vec![
+                        "--getexistingdirectory".to_owned(),
+                        ".".to_owned(),
+                        "--title".to_owned(),
+                        "Choose a Minecraft instance folder".to_owned(),
+                    ],
+                    PickKind::File => vec![
+                        "--getopenfilename".to_owned(),
+                        ".".to_owned(),
+                        "*.mrpack *.zip|Modpack files".to_owned(),
+                    ],
+                };
+                match std::process::Command::new("kdialog").args(&kdialog_args).output() {
+                    Ok(output) => output,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(
+                            "No native file dialog is available. Install zenity or kdialog, or type the path in the box."
+                                .to_owned(),
+                        );
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok(if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        });
+    }
+    #[allow(unreachable_code)]
+    {
+        Err("No native file dialog is available. Type the path in the box instead.".to_owned())
+    }
+}
+
 /// Open a folder in the system file manager.
 fn open_path(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
@@ -5972,6 +7210,7 @@ mod tests {
             server: "play.example.com:25565".into(),
             api_url: "https://noir.example.com".into(),
             version: "1.8.9".into(),
+            instance_id: "my-pack".into(),
             fabric: false,
             loader: "forge".into(),
             jvm_args: "-XX:+UseG1GC".into(),
@@ -5990,6 +7229,7 @@ mod tests {
         assert_eq!(empty.username, "Player");
         assert_eq!(empty.memory, "2G");
         assert_eq!(empty.version, config::DEFAULT_MC_VERSION);
+        assert!(empty.instance_id.is_empty());
         assert!(empty.fabric);
         assert!(empty.loader.is_empty());
         assert_eq!(active_loader(&empty), Loader::Fabric);
@@ -6324,6 +7564,25 @@ mod tests {
             local_process: None,
             local_pending_delete: None,
             local_console: String::new(),
+            imported_instances: Vec::new(),
+            instance_folder_input: String::new(),
+            instance_folder_plan: None,
+            instance_folder_error: None,
+            instance_name_edit: String::new(),
+            instance_version_edit: String::new(),
+            instance_loader_edit: Loader::Fabric,
+            instance_loader_version_edit: String::new(),
+            instance_loader_required: false,
+            instance_selection: ImportSelection::default(),
+            modpack_input: String::new(),
+            modpack_plan: None,
+            modpack_error: None,
+            modpack_name_edit: String::new(),
+            import_rx: None,
+            import_busy: None,
+            import_progress: String::new(),
+            instance_message: None,
+            instance_pending_delete: None,
             sky: None,
             logo: None,
         };
@@ -6365,10 +7624,12 @@ mod tests {
         let mut prefs = Prefs::default();
         assert_eq!(active_loader(&prefs), Loader::Fabric);
         assert_eq!(loader_label(Loader::Forge), "Forge");
-        assert_eq!(loader_label(Loader::Quilt), "Quilt Loader + FPS mods");
+        assert_eq!(loader_label(Loader::Quilt), "Quilt Loader + mods");
+        prefs.instance_id = "pack".into();
         set_loader(&mut prefs, Loader::NeoForge);
         assert_eq!(prefs.loader, "neoforge");
         assert!(prefs.fabric);
+        assert!(prefs.instance_id.is_empty());
         assert_eq!(loader_label(active_loader(&prefs)), "NeoForge");
         set_loader(&mut prefs, Loader::Vanilla);
         assert_eq!(active_loader(&prefs), Loader::Vanilla);
@@ -6472,11 +7733,146 @@ mod tests {
         assert!(app.cf_results_error.is_none());
     }
 
+    fn sample_imported(name: &str, loader: Loader, loader_version: Option<&str>) -> ImportedInstance {
+        ImportedInstance {
+            id: "sample-pack".into(),
+            dir: PathBuf::from("C:/Noir/instances/imported/sample-pack"),
+            meta: instances::InstanceMeta {
+                name: name.into(),
+                mc_version: "1.20.1".into(),
+                loader,
+                loader_version: loader_version.map(str::to_owned),
+                source: "CurseForge".into(),
+                source_path: "C:/Packs/sample.zip".into(),
+                pack_version: Some("2.4.0".into()),
+                imported_at: 0,
+                imported: vec!["mods".into(), "config".into()],
+            },
+        }
+    }
+
+    #[test]
+    fn folder_preview_clears_old_loader_version_and_requires_loader_for_unknown_mods() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "noir-gui-import-test-{}-{stamp}",
+            std::process::id()
+        ));
+        let forge = root.join("Forge Pack");
+        fs::create_dir_all(forge.join("mods")).unwrap();
+        fs::write(
+            forge.join("minecraftinstance.json"),
+            br#"{"name":"Forge Pack","gameVersion":"1.20.1","baseModLoader":{"name":"forge-47.2.0"}}"#,
+        )
+        .unwrap();
+        fs::write(forge.join("mods/jei.jar"), b"not a real jar").unwrap();
+
+        let mut app = test_app(Tab::Instances, None);
+        app.instance_folder_input = forge.display().to_string();
+        app.check_instance_folder();
+        assert!(app.instance_folder_plan.is_some());
+        assert_eq!(app.instance_loader_edit, Loader::Forge);
+        assert_eq!(app.instance_loader_version_edit, "47.2.0");
+        assert!(!app.instance_loader_required);
+        app.pick_instance_loader(Loader::Fabric);
+        assert_eq!(app.instance_loader_edit, Loader::Fabric);
+        assert!(app.instance_loader_version_edit.is_empty());
+        app.pick_instance_loader(Loader::Fabric);
+        assert!(app.instance_loader_version_edit.is_empty());
+
+        let unknown = root.join("Unknown Pack");
+        fs::create_dir_all(unknown.join("mods")).unwrap();
+        fs::write(unknown.join("mods/mystery.jar"), b"not a real jar").unwrap();
+        app.instance_folder_input = unknown.display().to_string();
+        app.check_instance_folder();
+        assert!(app.instance_loader_required);
+        assert_eq!(app.instance_loader_edit, Loader::Vanilla);
+        assert!(app
+            .instance_folder_error
+            .as_deref()
+            .unwrap()
+            .contains("No mod loader was detected"));
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("No mod loader was detected"));
+
+        app.instance_loader_required = true;
+        app.pick_instance_loader(Loader::Fabric);
+        assert!(!app.instance_loader_required);
+        assert!(app.instance_folder_error.is_none());
+
+        // Picking Vanilla again must not let mods with no detected loader pass.
+        app.pick_instance_loader(Loader::Vanilla);
+        assert!(app.instance_loader_required);
+        assert!(app
+            .instance_folder_error
+            .as_deref()
+            .unwrap()
+            .contains("No mod loader was detected"));
+        app.pick_instance_loader(Loader::Quilt);
+        assert!(!app.instance_loader_required);
+        assert!(app.instance_folder_error.is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn imported_instance_card_renders_and_becomes_selected() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Instances, None);
+        app.imported_instances = vec![sample_imported("Better Adventure", Loader::Forge, Some("47.2.0"))];
+        app.prefs.instance_id = "sample-pack".into();
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("Better Adventure"));
+        assert!(text.contains("Minecraft 1.20.1 · Forge 47.2.0"));
+        assert!(text.contains("Pack version 2.4.0"));
+        assert!(text.contains("SELECTED"));
+        assert!(text.contains("Use normal version"));
+        assert!(text.contains("Open folder"));
+        assert!(text.contains("Confirm delete") == false);
+
+        app.instance_pending_delete = Some("sample-pack".into());
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("Confirm delete"));
+        assert!(text.contains("Cancel"));
+    }
+
+    #[test]
+    fn selected_imported_instance_cards_on_home_and_settings() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = test_app(Tab::Home, None);
+        app.imported_instances = vec![sample_imported("Better Adventure", Loader::Forge, Some("47.2.0"))];
+        app.prefs.instance_id = "sample-pack".into();
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("SELECTED INSTANCE"));
+        assert!(text.contains("Better Adventure"));
+        assert!(text.contains("Manage instances"));
+        assert!(text.contains("INSTANCE"));
+
+        app.tab = Tab::Settings;
+        app.versions_loaded = true;
+        let _ = frame_text(&mut app, &ctx);
+        let text = frame_text(&mut app, &ctx);
+        assert!(text.contains("Imported instance active: Better Adventure"));
+        assert!(text.contains("Apply to this instance"));
+        assert!(text.contains("Active instance"));
+    }
+
     #[test]
     fn every_tab_renders_without_an_account() {
         for tab in [
             Tab::Home,
             Tab::Versions,
+            Tab::Instances,
             Tab::AddMods,
             Tab::Mods,
             Tab::Skins,
@@ -6505,6 +7901,15 @@ mod tests {
                     assert!(text.contains("Releases"));
                     assert!(text.contains("Snapshots"));
                     assert!(text.contains("Java 21 or newer"));
+                }
+                Tab::Instances => {
+                    assert!(text.contains("Instances & modpacks"));
+                    assert!(text.contains("ADD A MINECRAFT INSTANCE"));
+                    assert!(text.contains("ADD A MODPACK FILE"));
+                    assert!(text.contains("IMPORTED INSTANCES"));
+                    assert!(text.contains("No imported instances yet"));
+                    assert!(text.contains("Choose folder"));
+                    assert!(text.contains("Choose file"));
                 }
                 Tab::AddMods => {
                     assert!(text.contains("Add Mods"));

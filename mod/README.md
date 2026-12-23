@@ -44,6 +44,8 @@ launcher installs. After a change, copy the jars to `launcher/assets/noir-mods/`
 
 `Right Shift` opens the Noir menu above the game without pausing. `Right Shift` or `Esc` closes it.
 
+When OneConfig is installed (the launcher adds it on Minecraft 1.21.1, 1.21.11, and 26.1.2–26.4.1 with OneClient's bundles), OneConfig opens its own screen on the same `Right Shift` press before this mod's tick runs. The mod sees that OneConfig screen and swaps the Noir menu in, so `Right Shift` still shows the Noir menu. OneConfig's menu and HUD editor stay open with `/oneconfig` and `/oneconfig hud`.
+
 The shell follows the OneConfig layout (sidebar with a logo, pages, a top search box, and module cards) and is written as our own code. The logo mark is drawn in the game (a dark N on an accent tile, with a cyan corner dot on large sizes); no Polyfrost or OneLauncher code or assets are used.
 
 - **Backdrop:** blurred and darkened game view, dark panel with a purple and pink accent.
@@ -97,7 +99,7 @@ Open **HUD layout** from the HUD category (or All modules) and press **Open**.
 
 - `Right Shift` opens and closes the menu.
 - `K` cycles the FPS preset (only while no screen is open): Balanced, Competitive, Max FPS.
-- Hold `C` to zoom (FOV 30 while held; the saved FOV returns on release).
+- Hold `C` to zoom (FOV 30 while held; the saved FOV returns on release). When Zoomify is installed (it also uses `C`), the Noir zoom stays off and Zoomify handles the key.
 
 ## Settings file
 
@@ -173,7 +175,7 @@ compatibility layers in the mod handle the game API changes:
 
 ## Notes
 
-- The big FPS gains come from the open-source mods the launcher installs (Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, plus Fabric API and Cloth Config, and the load-time mods C2ME, ScalableLux, Async Logger, Gnetum, Ixeris, and ModernFix from OneClient's performance bundle), not from this mod alone.
+- The big FPS gains come from the open-source mods the launcher installs, not from this mod alone: OneClient's HUD, Performance, QoL, and Utility bundles on the Minecraft versions OneClient supports (1.21.1, 1.21.11, 26.1.2–26.4.1), and on other versions the Modrinth FPS list (Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, Fabric API, Cloth Config, plus C2ME, ScalableLux, Async Logger, Gnetum, Ixeris, and ModernFix).
 - The client mixins are small: `KeyBindingMixin` makes the sneak key read as held while toggle sneak is on, `MouseMixin` feeds the CPS counter, and `HudMixin` (1.14 only) calls the HUD draw. No packets are sent by any of them.
 - `HudRenderCallback` and the key binding helper are deprecated in newer Fabric API versions but still work on 1.15–1.21.11. 26.x uses the current HUD element registry and key mapping helper. They keep the mod small.
 - Everything here is our own code. The menu idea follows common client-menu layouts (Feather and Mako were used as reading material only, and the OneConfig layout was rebuilt from scratch); no third-party code or assets were copied. OneLauncher is GPL-3.0-only and OneConfig is LGPL-3.0 with branding terms, so neither is bundled or linked.

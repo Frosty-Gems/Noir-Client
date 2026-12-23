@@ -57,8 +57,8 @@ impl Loader {
     pub fn label(self) -> &'static str {
         match self {
             Loader::Vanilla => "Vanilla (no mods)",
-            Loader::Fabric => "Fabric + FPS mods",
-            Loader::Quilt => "Quilt Loader + FPS mods",
+            Loader::Fabric => "Fabric + mods",
+            Loader::Quilt => "Quilt Loader + mods",
             Loader::Forge => "Forge (+ your mods)",
             Loader::NeoForge => "NeoForge (+ your mods)",
         }

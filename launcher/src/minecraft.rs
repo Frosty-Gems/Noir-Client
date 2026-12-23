@@ -37,6 +37,18 @@ pub struct Auth {
     pub user_type: String,
 }
 
+/// Which mods `prepare` may change in the instance folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModSetup {
+    /// Normal launch: install the automatic mods (OneClient's bundles when it
+    /// has them for this version, otherwise the FPS mod list) and the embedded Noir mod.
+    Default,
+    /// Imported instance: keep the pack's mods and add only the embedded Noir mod.
+    BundledOnly,
+    /// Do not install or remove any mods.
+    None,
+}
+
 /// A fully resolved Java command. `args` includes JVM args, main class, and game args.
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
@@ -443,7 +455,9 @@ pub fn prepare(
     mc_version: &str,
     // Mod loader to install: Vanilla, Fabric, Quilt, Forge, or NeoForge.
     loader: Loader,
-    install_mods: bool,
+    // Loader version to pin (for example a modpack's Forge or Fabric version).
+    loader_version: Option<&str>,
+    mod_setup: ModSetup,
     auth: &Auth,
     memory: &str,
     server: Option<&str>,
@@ -454,6 +468,11 @@ pub fn prepare(
 ) -> Result<LaunchPlan> {
     fs::create_dir_all(game_dir)
         .with_context(|| format!("Could not create game directory {}", game_dir.display()))?;
+    let loader_version = match loader_version.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(validate_loader_version(value)?),
+        None => None,
+    };
+    let loader_version = loader_version.as_deref();
 
     note(progress, format!("Reading Minecraft {mc_version} manifest..."));
     let mut manifest: VersionManifest = fetch_json_cached(client, VERSION_MANIFEST_URL, CACHE_TTL)?;
@@ -506,17 +525,14 @@ pub fn prepare(
     match loader {
         Loader::Vanilla => {}
         Loader::Fabric => {
+            let fabric_loader = loader_version.unwrap_or(crate::config::DEFAULT_FABRIC_LOADER);
             let fabric_url = format!(
-                "{FABRIC_PROFILE_URL}/{mc_version}/{}/profile/json",
-                crate::config::DEFAULT_FABRIC_LOADER
+                "{FABRIC_PROFILE_URL}/{mc_version}/{fabric_loader}/profile/json"
             );
             match fetch_json::<FabricProfile>(client, &fabric_url) {
                 Ok(found) => {
                     let id = if found.id.trim().is_empty() {
-                        format!(
-                            "noir-{mc_version}-fabric-{}",
-                            crate::config::DEFAULT_FABRIC_LOADER
-                        )
+                        format!("noir-{mc_version}-fabric-{fabric_loader}")
                     } else {
                         found.id.clone()
                     };
@@ -547,7 +563,7 @@ pub fn prepare(
                 ),
             }
         }
-        Loader::Quilt => match quilt_overlay(client, mc_version) {
+        Loader::Quilt => match quilt_overlay(client, mc_version, loader_version) {
             Ok(found) => overlay = Some(found),
             Err(error) => note(
                 progress,
@@ -558,11 +574,11 @@ pub fn prepare(
         },
         Loader::Forge => {
             note(progress, format!("Preparing Forge for Minecraft {mc_version}..."));
-            overlay = Some(forge_overlay(client, game_dir, mc_version, progress)?);
+            overlay = Some(forge_overlay(client, game_dir, mc_version, loader_version, progress)?);
         }
         Loader::NeoForge => {
             note(progress, format!("Preparing NeoForge for Minecraft {mc_version}..."));
-            overlay = Some(neoforge_overlay(client, game_dir, mc_version, progress)?);
+            overlay = Some(neoforge_overlay(client, game_dir, mc_version, loader_version, progress)?);
         }
     }
 
@@ -607,61 +623,148 @@ pub fn prepare(
     }
 
     let mut mods_installed = 0usize;
-    if install_mods && overlay.is_none() {
-        crate::mods::remove_bundled_mod(game_dir);
-        note(progress, "Skipping mods: no compatible loader was found for this version.");
-    } else if install_mods && loader.installs_fps_mods() {
-        note(progress, "Installing FPS mods from Modrinth...");
-        let installed = crate::mods::install_fps_mods(client, game_dir, mc_version)?;
-        for item in &installed {
-            note(
-                progress,
-                format!(
-                    "  {} {} {}",
-                    if item.downloaded { "+" } else { "=" },
-                    item.name,
-                    item.version
-                ),
-            );
+    match mod_setup {
+        ModSetup::None => {
+            note(progress, "Skipping automatic mods.");
         }
-        if installed.is_empty() {
-            note(
-                progress,
-                format!(
-                    "No automatic FPS mods are available for Minecraft {mc_version}. Optimized Java flags and options.txt are still applied."
-                ),
-            );
-        }
-        // Install the embedded Noir mod build for this Minecraft version. Any other
-        // copy in mods/ is removed first so Fabric never loads two Noir mods.
-        let bundled = match crate::mods::bundled_mod_for(mc_version) {
-            Some(build) => Some(crate::mods::install_bundled_mod(game_dir, build)?),
-            None => {
-                crate::mods::remove_bundled_mod(game_dir);
-                None
+        ModSetup::BundledOnly => {
+            if overlay.is_some() && loader.installs_fps_mods() {
+                match crate::mods::bundled_mod_for(mc_version) {
+                    Some(build) => {
+                        let bundled = crate::mods::install_bundled_mod(game_dir, build)?;
+                        note(
+                            progress,
+                            format!(
+                                "  {} Noir Client mod {} for Minecraft {} (embedded)",
+                                if bundled.downloaded { "+" } else { "=" },
+                                bundled.version,
+                                mc_version
+                            ),
+                        );
+                        mods_installed = 1;
+                    }
+                    None => note(
+                        progress,
+                        format!(
+                            "The Noir menu mod has no build for Minecraft {mc_version}. Existing mods are kept."
+                        ),
+                    ),
+                }
+            } else {
+                note(progress, "Keeping the mods that came with this instance.");
             }
-        };
-        match &bundled {
-            Some(bundled) => note(
-                progress,
-                format!(
-                    "  {} Noir Client mod {} for Minecraft {} (embedded)",
-                    if bundled.downloaded { "+" } else { "=" },
-                    bundled.version,
-                    mc_version
-                ),
-            ),
-            None => note(
-                progress,
-                format!(
-                    "The Noir menu mod has no build for Minecraft {}. This version launches with the FPS mods only.",
-                    mc_version
-                ),
-            ),
         }
-        mods_installed = installed.len() + usize::from(bundled.is_some());
-    } else if install_mods {
-        crate::mods::remove_bundled_mod(game_dir);
+        ModSetup::Default if overlay.is_none() => {
+            crate::mods::remove_bundled_mod(game_dir);
+            note(progress, "Skipping mods: no compatible loader was found for this version.");
+        }
+        ModSetup::Default if loader.installs_fps_mods() => {
+            // OneClient's bundle mods (HUD, Performance, QoL, Utility) are the
+            // main mod set when OneClient ships them for this Minecraft version.
+            let oneclient = match crate::mods::install_oneclient_bundles(
+                client, game_dir, mc_version, progress,
+            ) {
+                Ok(installed) => installed,
+                Err(error) => {
+                    note(
+                        progress,
+                        format!("Could not install the OneClient mod set: {error:#}"),
+                    );
+                    None
+                }
+            };
+            let automatic_mods = if let Some(oneclient) = oneclient {
+                note(
+                    progress,
+                    format!(
+                        "OneClient bundles ready: {} bundles, {} mods, {} shaderpacks ({} downloaded, {} overrides){}.",
+                        oneclient.bundles,
+                        oneclient.mods,
+                        oneclient.shaderpacks,
+                        oneclient.downloaded,
+                        oneclient.overrides,
+                        if oneclient.failed > 0 {
+                            format!(
+                                ", {} files failed and will be tried again next launch",
+                                oneclient.failed
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ),
+                );
+                oneclient.mods
+            } else if crate::mods::oneclient_installed(game_dir) {
+                // The bundle list could not be read this time. The pinned bundle
+                // files are still in mods/, so adding the FPS list could load two
+                // copies of the same mod.
+                note(
+                    progress,
+                    "OneClient's files are already in this instance, so the built-in FPS mod list is not added. The OneClient bundle list was not available for this launch.",
+                );
+                crate::mods::installed_mods(game_dir)
+                    .map(|mods| mods.len())
+                    .unwrap_or(0)
+            } else {
+                note(
+                    progress,
+                    format!(
+                        "OneClient bundles are not available for Minecraft {mc_version}. Installing FPS mods from Modrinth..."
+                    ),
+                );
+                let installed = crate::mods::install_fps_mods(client, game_dir, mc_version)?;
+                for item in &installed {
+                    note(
+                        progress,
+                        format!(
+                            "  {} {} {}",
+                            if item.downloaded { "+" } else { "=" },
+                            item.name,
+                            item.version
+                        ),
+                    );
+                }
+                if installed.is_empty() {
+                    note(
+                        progress,
+                        format!(
+                            "No automatic FPS mods are available for Minecraft {mc_version}. Optimized Java flags and options.txt are still applied."
+                        ),
+                    );
+                }
+                installed.len()
+            };
+            // Install the embedded Noir mod build for this Minecraft version. Any
+            // other copy in mods/ is removed first so Fabric never loads two Noir mods.
+            let bundled = match crate::mods::bundled_mod_for(mc_version) {
+                Some(build) => Some(crate::mods::install_bundled_mod(game_dir, build)?),
+                None => {
+                    crate::mods::remove_bundled_mod(game_dir);
+                    None
+                }
+            };
+            match &bundled {
+                Some(bundled) => note(
+                    progress,
+                    format!(
+                        "  {} Noir Client mod {} for Minecraft {} (embedded)",
+                        if bundled.downloaded { "+" } else { "=" },
+                        bundled.version,
+                        mc_version
+                    ),
+                ),
+                None => note(
+                    progress,
+                    format!(
+                        "The Noir menu mod has no build for Minecraft {}. This version launches with the automatic mods only.",
+                        mc_version
+                    ),
+                ),
+            }
+            mods_installed = automatic_mods + usize::from(bundled.is_some());
+        }
+        ModSetup::Default => {
+            crate::mods::remove_bundled_mod(game_dir);
         note(
             progress,
             format!(
@@ -699,9 +802,8 @@ pub fn prepare(
                 ),
             );
         }
-        mods_installed = installed.len();
-    } else {
-        note(progress, "Skipping mods (--skip-mods).");
+            mods_installed = installed.len();
+        }
     }
 
     if let Some(path) = crate::optimize::ensure_options(game_dir, mc_version, optimize.fps_preset)?
@@ -1039,14 +1141,41 @@ fn fetch_text(client: &Client, url: &str) -> Result<String> {
     Ok(text)
 }
 
-fn quilt_overlay(client: &Client, mc_version: &str) -> Result<LoaderOverlay> {
-    let list_url = format!("{QUILT_META_URL}/{mc_version}");
-    let entries: Vec<QuiltLoaderEntry> = fetch_json(client, &list_url)?;
-    let loader_version = entries
-        .first()
-        .map(|entry| entry.loader.version.clone())
-        .filter(|version| !version.trim().is_empty())
-        .with_context(|| format!("No Quilt Loader build exists for Minecraft {mc_version}"))?;
+/// Accept a loader version made of safe version characters.
+fn validate_loader_version(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    let value = match value.strip_prefix('v') {
+        Some(rest) if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) => rest,
+        _ => value,
+    };
+    if value.is_empty()
+        || value.len() > 64
+        || value
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')))
+    {
+        bail!("`{raw}` is not a valid loader version.");
+    }
+    Ok(value.to_owned())
+}
+
+fn quilt_overlay(
+    client: &Client,
+    mc_version: &str,
+    wanted_version: Option<&str>,
+) -> Result<LoaderOverlay> {
+    let loader_version = match wanted_version {
+        Some(version) => version.to_owned(),
+        None => {
+            let list_url = format!("{QUILT_META_URL}/{mc_version}");
+            let entries: Vec<QuiltLoaderEntry> = fetch_json(client, &list_url)?;
+            entries
+                .first()
+                .map(|entry| entry.loader.version.clone())
+                .filter(|version| !version.trim().is_empty())
+                .with_context(|| format!("No Quilt Loader build exists for Minecraft {mc_version}"))?
+        }
+    };
     let profile_url = format!("{QUILT_META_URL}/{mc_version}/{loader_version}/profile/json");
     let found: FabricProfile = fetch_json(client, &profile_url)?;
     let id = if found.id.trim().is_empty() {
@@ -1164,9 +1293,16 @@ fn forge_overlay(
     client: &Client,
     game_dir: &Path,
     mc_version: &str,
+    wanted_version: Option<&str>,
     progress: Option<Progress<'_>>,
 ) -> Result<LoaderOverlay> {
-    let forge_version = resolve_forge_version(client, mc_version)?;
+    let forge_version = match wanted_version {
+        Some(version) => version
+            .strip_prefix(&format!("{mc_version}-"))
+            .unwrap_or(version)
+            .to_owned(),
+        None => resolve_forge_version(client, mc_version)?,
+    };
     let url = format!(
         "{FORGE_MAVEN_BASE}/{mc_version}-{forge_version}/forge-{mc_version}-{forge_version}-installer.jar"
     );
@@ -1186,9 +1322,16 @@ fn neoforge_overlay(
     client: &Client,
     game_dir: &Path,
     mc_version: &str,
+    wanted_version: Option<&str>,
     progress: Option<Progress<'_>>,
 ) -> Result<LoaderOverlay> {
-    let version = resolve_neoforge_version(client, mc_version)?;
+    let version = match wanted_version {
+        Some(version) => version
+            .strip_prefix("neoforge-")
+            .unwrap_or(version)
+            .to_owned(),
+        None => resolve_neoforge_version(client, mc_version)?,
+    };
     let url = format!("{NEOFORGE_MAVEN_BASE}/{version}/neoforge-{version}-installer.jar");
     let filename = format!("neoforge-{version}-installer.jar");
     run_loader_installer(
@@ -2437,6 +2580,18 @@ mod tests {
             }),
             features: None,
         }
+    }
+
+    #[test]
+    fn loader_versions_are_validated_and_normalized() {
+        assert_eq!(validate_loader_version(" 0.16.10 ").unwrap(), "0.16.10");
+        assert_eq!(validate_loader_version("v47.2.0").unwrap(), "47.2.0");
+        assert_eq!(validate_loader_version("neoforge-21.1.66").unwrap(), "neoforge-21.1.66");
+        assert!(validate_loader_version("").is_err());
+        assert!(validate_loader_version("   ").is_err());
+        assert!(validate_loader_version("../1.0").is_err());
+        assert!(validate_loader_version("1.0 beta").is_err());
+        assert!(validate_loader_version(&"1".repeat(65)).is_err());
     }
 
     #[test]
