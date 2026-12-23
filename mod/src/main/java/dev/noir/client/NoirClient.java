@@ -16,6 +16,7 @@ import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.TitleScreen;
 
 /**
  * Client entry point: key bindings, HUD, FPS presets, fullbright, zoom,
@@ -80,6 +81,11 @@ public final class NoirClient implements ClientModInitializer {
 			if (!appliedStartupPreset && client.options != null) {
 				appliedStartupPreset = true;
 				presets.apply(FpsPresets.Preset.fromKey(config.preset));
+			}
+
+			// The Noir lobby takes the place of the vanilla title screen on every version.
+			if (config.lobby && Compat.screen(client) instanceof TitleScreen) {
+				Compat.setScreen(client, new NoirLobbyScreen());
 			}
 
 			while (openMenuKey.consumeClick()) {
@@ -289,6 +295,35 @@ public final class NoirClient implements ClientModInitializer {
 
 	static FpsPresets presets() {
 		return presets;
+	}
+
+	/** Switches back to the vanilla title screen and turns the Noir lobby off. */
+	static void useVanillaLobby() {
+		if (config != null) {
+			config.lobby = false;
+			config.save();
+		}
+
+		Minecraft client = Minecraft.getInstance();
+
+		if (client != null) {
+			Compat.setScreen(client, new TitleScreen());
+		}
+	}
+
+	static void toggleFullscreen() {
+		Minecraft client = Minecraft.getInstance();
+
+		if (client == null || client.options == null) {
+			return;
+		}
+
+//#if MC >= 260300
+		client.options.fullscreen().set(!client.options.fullscreen().get());
+		client.options.save();
+//#else
+		Compat.window(client).toggleFullScreen();
+//#endif
 	}
 
 	/** Clear the open-menu key press so the screen can close without opening again. */

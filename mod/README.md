@@ -1,6 +1,7 @@
 # Noir Client mod (Fabric, Minecraft 1.14 to 26.4.1)
 
-Client-side Fabric mod with an original OneConfig-style in-game menu, a drag-and-drop HUD editor,
+Client-side Fabric mod with an original OneClient-style lobby (our own main menu in place of the
+vanilla title screen), an original OneConfig-style in-game menu, a drag-and-drop HUD editor,
 FPS presets, toggle sprint and sneak, zoom, fullbright, and particle cosmetics.
 
 The mod is built for **every Minecraft release that Fabric Loader supports**: 1.14 to 26.4.1
@@ -40,9 +41,35 @@ version, and the mixin compatibility level. Put it in the Minecraft `mods/` fold
 Fabric API for that Minecraft version (exact versions in `builds.txt`) and the mods the
 launcher installs. After a change, copy the jars to `launcher/assets/noir-mods/`.
 
+## Lobby (Noir main menu)
+
+The Noir lobby takes the place of the vanilla title screen on every Minecraft version the mod
+supports (1.14 to 26.4.1). It follows the OneClient flow from the lobby to the menu to the
+in-game modules:
+
+- **Lobby:** our drawn Noir logo mark, the NOIR CLIENT wordmark, and glass buttons:
+  Singleplayer, Multiplayer, Realms (1.16.5 and newer), then Settings and Mods side by side.
+  The backdrop is our own night sky: a dark gradient, a soft purple and cyan glow, and
+  twinkling stars. The footer shows `NOIR CLIENT  Fabric <version>` on the left and the Mojang
+  notice on the right. The top-right chips are `Vanilla Menu`, `Fullscreen`, and `Quit`.
+- **Menu:** **Mods** opens the Noir menu on its Mods page (mod cards). `Esc` or `Right Shift`
+  closes the menu and returns to the lobby. In the lobby every setting can be changed and
+  toggled; the HUD editor stays in game only (its buttons read `HUD editor in game` and
+  `In game only`).
+- **In-game modules:** each mod card on the Mods page (Noir HUD, Performance, Movement, Visual,
+  Client) opens its own settings page with the module toggles, the FPS preset buttons, and the
+  HUD editor button.
+- **Vanilla Menu** switches to the vanilla title screen and turns the lobby off (`lobby` in
+  `config/noir-client.json`). Turn the lobby back on with the **Noir lobby** module under
+  **Client** on the Mods page.
+- **How it opens:** the client tick checks the open screen. When the vanilla title screen
+  appears and `lobby` is true, the mod swaps in the Noir lobby.
+
 ## Menu (`Right Shift`)
 
 `Right Shift` opens the Noir menu above the game without pausing. `Right Shift` or `Esc` closes it.
+From the Noir lobby, the **Mods** button opens the same menu on its Mods page, and closing the
+menu returns to the lobby.
 
 When OneConfig is installed (the launcher adds it on Minecraft 1.21.1, 1.21.11, and 26.1.2–26.4.1 with OneClient's bundles), OneConfig opens its own screen on the same `Right Shift` press before this mod's tick runs. The mod sees that OneConfig screen and swaps the Noir menu in, so `Right Shift` still shows the Noir menu. OneConfig's menu and HUD editor stay open with `/oneconfig` and `/oneconfig hud`.
 
@@ -51,7 +78,7 @@ The shell follows the OneConfig layout (sidebar with a logo, pages, a top search
 - **Backdrop:** blurred and darkened game view, dark panel with a purple and pink accent.
 - **Sidebar:** the drawn Noir logo mark, the pages Home, Mods, HUD, Keybinds, and Profiles, and key hints at the bottom. A search box (`Ctrl+F` focuses it) sits at the top of the content area and searches across all modules; type in it to see matching modules from every group.
 - **Home:** a hero line, quick actions (FPS preset, HUD editor, Profiles), stat tiles (modules, FPS preset, profile), and links to the mod groups.
-- **Mods:** a grid of four mod cards (Noir HUD, Performance, Movement, Visual) with an on/total count. Click a card to open its settings page with a **Back** button, module rows with toggle switches (click to switch on or off), FPS preset buttons, and the HUD layout **Open** button. The list scrolls with the mouse wheel; `K` and `C` key chips show the matching key binds.
+- **Mods:** a grid of five mod cards (Noir HUD, Performance, Movement, Visual, Client) with an on/total count. Click a card to open its settings page with a **Back** button, module rows with toggle switches (click to switch on or off), FPS preset buttons, and the HUD layout **Open** button (`In game only` while no world is loaded, for example when the lobby opened the menu). The list scrolls with the mouse wheel; `K` and `C` key chips show the matching key binds. The **Client** card holds the **Noir lobby** toggle.
 - **HUD:** HUD element toggles and the button that opens the HUD editor.
 - **Keybinds:** the key list (`Right Shift`, `Ctrl+F`, `K`, `C`).
 - **Profiles:** Default, Competitive, and Cinematic. Applying one sets its FPS preset and options, saves the profile name in `config/noir-client.json`, and turns toggle sneak off. Toggling a module or choosing an FPS preset sets the profile to `Custom`.
@@ -82,6 +109,7 @@ Zoom stays on in every profile, and toggle sneak is set off when a profile is ap
 | Performance | Fullbright | Raises brightness to maximum; off puts it back to normal. |
 | Visual | Cosmetic effects | Client-side particles around your player. |
 | Visual | Zoom | Hold `C` to zoom in. Release `C` to return. |
+| Client | Noir lobby | Show the Noir lobby in place of the vanilla title screen. |
 
 ## HUD editor
 
@@ -121,6 +149,7 @@ The menu saves to `config/noir-client.json` in the Minecraft run directory:
   "toggleSneak": false,
   "preset": "balanced",
   "profile": "Default",
+  "lobby": true,
   "hudPos": {
     "fps": [0.004, 0.01],
     "coords": [0.004, 0.086]
@@ -128,7 +157,7 @@ The menu saves to `config/noir-client.json` in the Minecraft run directory:
 }
 ```
 
-Missing fields use their defaults, so a config file from version 0.1.0 still loads. The saved preset applies once when the client starts.
+Missing fields use their defaults, so a config file from version 0.1.0 still loads (new files get `"lobby": true`). The saved preset applies once when the client starts.
 
 ## FPS presets
 
@@ -167,6 +196,7 @@ compatibility layers in the mod handle the game API changes:
 
 - **Drawing (`Gfx.java`):** `GuiComponent` (1.14–1.15.2), `PoseStack`/`MatrixStack` (1.16–1.19.4), `GuiGraphics` (1.20–1.21.11), and `GuiGraphicsExtractor` (26.x). Scissor uses GL calls on 1.14–1.15, `RenderSystem` on 1.16–1.19.2, and the game helper (`GuiComponent.enableScissor`) from 1.19.3.
 - **Screens (`NoirMenuScreen.java`):** `render` on 1.14–1.21.11, `extractRenderState` on 26.1–26.3 (mouse X/Y arguments) and 26.4 (mouse X/Y on the extractor). Input uses `keyPressed(int, int, int)` before 1.21.9 and `KeyEvent`/`MouseButtonEvent` from 1.21.9.
+- **Lobby (`NoirLobbyScreen.java`):** the client tick swaps `TitleScreen` for the lobby. Singleplayer and Multiplayer use `SelectWorldScreen(Screen)` and `JoinMultiplayerScreen(Screen)` on every version. Realms uses `RealmsMainScreen(Screen)` from 1.16.5 and is hidden on 1.14–1.15, which take a `RealmsScreen` parent. Settings uses `OptionsScreen(Screen, Options)` with the old package on 1.14–1.20.6, the `options` package on 1.21–26.2, and the three-argument constructor on 26.1–26.2 (two arguments again on 26.3+). Fullscreen uses `Window.toggleFullScreen()` up to 26.2 and the `fullscreen()` option from 26.3. Quit uses `Minecraft.stop()`. Rendering and clicks use the same version branches as the menu.
 - **HUD (`NoirClient.java`):** Fabric `HudRenderCallback` on 1.15–1.21.11 (one lambda argument on 1.15, two from 1.16) and `HudElementRegistry` on 26.x. Fabric API 1.14 has no HUD callback, so the 1.14 jar adds `HudMixin` at the end of `Gui.render`.
 - **Keys (`Keys.java`):** Minecraft 26.3 moved from GLFW numbers to SDL numbers for keys and mouse buttons; 1.14–1.21.11 and 26.1–26.2 use GLFW codes, 26.3+ uses `InputConstants` codes.
 - **Mixins:** `KeyBindingMixin` (toggle sneak) and `MouseMixin` (CPS) run everywhere; `MouseMixin` targets `onPress` before 1.21.9 and `onButton` from 1.21.9. `HudMixin` is only in the 1.14 build.
@@ -178,4 +208,4 @@ compatibility layers in the mod handle the game API changes:
 - The big FPS gains come from the open-source mods the launcher installs, not from this mod alone: OneClient's HUD, Performance, QoL, and Utility bundles on the Minecraft versions OneClient supports (1.21.1, 1.21.11, 26.1.2–26.4.1), and on other versions the Modrinth FPS list (Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, More Culling, BadOptimizations, Krypton, Fabric API, Cloth Config, plus C2ME, ScalableLux, Async Logger, Gnetum, Ixeris, and ModernFix).
 - The client mixins are small: `KeyBindingMixin` makes the sneak key read as held while toggle sneak is on, `MouseMixin` feeds the CPS counter, and `HudMixin` (1.14 only) calls the HUD draw. No packets are sent by any of them.
 - `HudRenderCallback` and the key binding helper are deprecated in newer Fabric API versions but still work on 1.15–1.21.11. 26.x uses the current HUD element registry and key mapping helper. They keep the mod small.
-- Everything here is our own code. The menu idea follows common client-menu layouts (Feather and Mako were used as reading material only, and the OneConfig layout was rebuilt from scratch); no third-party code or assets were copied. OneLauncher is GPL-3.0-only and OneConfig is LGPL-3.0 with branding terms, so neither is bundled or linked.
+- Everything here is our own code. The menu idea follows common client-menu layouts (Feather and Mako were used as reading material only, and the OneConfig layout was rebuilt from scratch); the lobby follows the OneClient main menu flow as an idea only. No third-party code, fonts, icons, or logos were copied. OneLauncher is GPL-3.0-only and OneConfig is LGPL-3.0 with branding terms, so neither is bundled or linked.

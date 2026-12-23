@@ -30,6 +30,8 @@ public final class NoirConfig {
 	public boolean zoom = true;
 	public boolean toggleSprint = false;
 	public boolean toggleSneak = false;
+	/** Show the Noir lobby in place of the vanilla title screen. */
+	public boolean lobby = true;
 	public String preset = "balanced";
 	/** Last chosen profile: Default, Competitive, Cinematic, or Custom, */
 	public String profile = "Default";

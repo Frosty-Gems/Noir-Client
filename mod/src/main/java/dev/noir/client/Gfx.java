@@ -30,6 +30,7 @@ final class Gfx {
 //#else
 final class Gfx extends GuiComponent {
 //#endif
+	private static final int LOGO_CYAN = 0xFF38D6FF;
 	private final Object raw;
 
 	Gfx(Object raw) {
@@ -137,6 +138,42 @@ final class Gfx extends GuiComponent {
 //#else
 		Minecraft.getInstance().getItemRenderer().renderAndDecorateItem(stack, x, y);
 //#endif
+	}
+
+	/** Our logo mark: a dark "N" on a bright tile. Drawn with rectangles, so every version has it. */
+	static void logoMark(Gfx g, int x, int y, int size, int tile, int mark) {
+		g.rect(x, y, x + size, y + size, tile);
+
+		int unit = Math.max(1, size / 16);
+		int thickness = Math.max(2, unit);
+		int innerWidth = Math.max(2 * thickness + 2, 8 * unit);
+		int innerHeight = Math.max(thickness + 2, 10 * unit);
+		int ox = x + (size - innerWidth) / 2;
+		int oy = y + (size - innerHeight) / 2;
+
+		// Left and right stems.
+		g.rect(ox, oy, ox + thickness, oy + innerHeight, mark);
+		g.rect(ox + innerWidth - thickness, oy, ox + innerWidth, oy + innerHeight, mark);
+
+		// Diagonal stroke, top-left to bottom-right.
+		int steps = 6;
+		int spanX = innerWidth - thickness * 2 - thickness;
+		int spanY = innerHeight - thickness;
+
+		if (spanX > 0 && spanY > 0) {
+			for (int step = 0; step <= steps; step++) {
+				int dx = ox + thickness + (int) Math.round((double) spanX * step / steps);
+				int dy = oy + (int) Math.round((double) spanY * step / steps);
+				g.rect(dx, dy, Math.min(ox + innerWidth - thickness, dx + thickness),
+						Math.min(oy + innerHeight, dy + thickness), mark);
+			}
+		}
+
+		if (size >= 30) {
+			// Small cyan light in the top-right corner of the tile, like the launcher icon.
+			int dot = Math.max(2, unit);
+			g.rect(x + size - dot - 2, y + 2, x + size - 2, y + 2 + dot, LOGO_CYAN);
+		}
 	}
 
 	/** Draws the search box. */

@@ -8,7 +8,7 @@ on:
         default: "macos-15"
       tag:
         description: "Release tag to attach files to"
-        default: "v0.1.8"
+        default: "v0.1.9"
   push:
     tags:
       - "v*"

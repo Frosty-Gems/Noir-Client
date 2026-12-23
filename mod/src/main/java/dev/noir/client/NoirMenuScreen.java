@@ -1,6 +1,5 @@
 package dev.noir.client;
 
-import net.fabricmc.loader.api.FabricLoader;
 //#if MC >= 260000
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 //#elseif MC >= 12000
@@ -50,7 +49,8 @@ public final class NoirMenuScreen extends Screen {
 		HUD("Noir HUD", "H", "FPS, coordinates, keystrokes and more."),
 		PERFORMANCE("Performance", "!", "FPS presets and fullbright."),
 		MOVEMENT("Movement", ">", "Toggle sprint and sneak."),
-		VISUAL("Visual", "~", "Zoom and cosmetics.");
+		VISUAL("Visual", "~", "Zoom and cosmetics."),
+		CLIENT("Client", "N", "Lobby screen and client options.");
 
 		private final String label;
 		private final String glyph;
@@ -71,7 +71,6 @@ public final class NoirMenuScreen extends Screen {
 	private static final int BORDER = 0xFF2A2A40;
 	private static final int ACCENT = 0xFFE879F9;
 	private static final int ACCENT_HOVER = 0xFFF0ABFC;
-	private static final int CYAN = 0xFF38D6FF;
 	private static final int TEXT = 0xFFF5F5FA;
 	private static final int MUTED = 0xFF9CA3AF;
 	private static final int DARK_TEXT = 0xFF140B18;
@@ -127,6 +126,7 @@ public final class NoirMenuScreen extends Screen {
 
 	private final List<Hit> hits = new ArrayList<>();
 	private final List<Module> modules = new ArrayList<>();
+	private final boolean fromLobby;
 	private Page page = Page.HOME;
 	private Group openGroup = null;
 	private String search = "";
@@ -142,7 +142,17 @@ public final class NoirMenuScreen extends Screen {
 	private int contentBottom = 0;
 
 	public NoirMenuScreen() {
+		this(false);
+	}
+
+	/** @param fromLobby true when the Mods button in the Noir lobby opened this menu */
+	public NoirMenuScreen(boolean fromLobby) {
 		super(Compat.txt("Noir Client"));
+		this.fromLobby = fromLobby;
+
+		if (fromLobby) {
+			page = Page.MODS;
+		}
 	}
 
 	public boolean isEditingHud() {
@@ -230,6 +240,9 @@ public final class NoirMenuScreen extends Screen {
 				() -> config.cosmetics, value -> config.cosmetics = value, null, false, false));
 		add(new Module(Group.VISUAL, "Zoom", "Hold C to zoom in. Release C to return.",
 				() -> config.zoom, value -> config.zoom = value, "C", false, false));
+		// Client
+		add(new Module(Group.CLIENT, "Noir lobby", "Show the Noir lobby in place of the vanilla title screen.",
+				() -> config.lobby, value -> config.lobby = value, null, false, false));
 	}
 
 	private void add(Module module) {
@@ -480,6 +493,12 @@ public final class NoirMenuScreen extends Screen {
 	@Override
 	public void onClose() {
 		saveConfig();
+
+		if (fromLobby && minecraft != null) {
+			Compat.setScreen(minecraft, new NoirLobbyScreen());
+			return;
+		}
+
 		super.onClose();
 	}
 
@@ -630,42 +649,6 @@ public final class NoirMenuScreen extends Screen {
 		return new int[] { contentRight - boxWidth, panel[1] + 12, boxWidth };
 	}
 
-	/** Our logo mark: a dark "N" on a bright tile. Drawn with rectangles, so every version has it. */
-	private void drawLogoMark(Gfx g, int x, int y, int size, int tile, int mark) {
-		g.rect(x, y, x + size, y + size, tile);
-
-		int unit = Math.max(1, size / 16);
-		int thickness = Math.max(2, unit);
-		int innerWidth = Math.max(2 * thickness + 2, 8 * unit);
-		int innerHeight = Math.max(thickness + 2, 10 * unit);
-		int ox = x + (size - innerWidth) / 2;
-		int oy = y + (size - innerHeight) / 2;
-
-		// Left and right stems.
-		g.rect(ox, oy, ox + thickness, oy + innerHeight, mark);
-		g.rect(ox + innerWidth - thickness, oy, ox + innerWidth, oy + innerHeight, mark);
-
-		// Diagonal stroke, top-left to bottom-right.
-		int steps = 6;
-		int spanX = innerWidth - thickness * 2 - thickness;
-		int spanY = innerHeight - thickness;
-
-		if (spanX > 0 && spanY > 0) {
-			for (int step = 0; step <= steps; step++) {
-				int dx = ox + thickness + (int) Math.round((double) spanX * step / steps);
-				int dy = oy + (int) Math.round((double) spanY * step / steps);
-				g.rect(dx, dy, Math.min(ox + innerWidth - thickness, dx + thickness),
-						Math.min(oy + innerHeight, dy + thickness), mark);
-			}
-		}
-
-		if (size >= 30) {
-			// Small cyan light in the top-right corner of the tile, like the launcher icon.
-			int dot = Math.max(2, unit);
-			g.rect(x + size - dot - 2, y + 2, x + size - 2, y + 2 + dot, CYAN);
-		}
-	}
-
 	private void keyHint(Gfx g, int x, int y, String key, String label) {
 		int chipWidth = font.width(key) + 10;
 		g.rect(x, y, x + chipWidth, y + 13, 0xFF1E1E30);
@@ -690,9 +673,9 @@ public final class NoirMenuScreen extends Screen {
 		g.rect(panelX, panelY, panelX + panelWidth, panelY + 2, ACCENT);
 
 		// Sidebar brand: our logo mark and wordmark.
-		drawLogoMark(g, panelX + 12, panelY + 11, 18, ACCENT, DARK_TEXT);
+		Gfx.logoMark(g, panelX + 12, panelY + 11, 18, ACCENT, DARK_TEXT);
 		g.text("\u00a7d\u00a7lNOIR \u00a7f\u00a7lCLIENT", panelX + 36, panelY + 12, TEXT);
-		g.text("\u00a78v" + modVersion() + "  \u00a77Fabric", panelX + 36, panelY + 24, MUTED);
+		g.text("\u00a78v" + Compat.modVersion() + "  \u00a77Fabric", panelX + 36, panelY + 24, MUTED);
 		g.rect(panelX + 12, panelY + 38, panelX + sidebar - 12, panelY + 39, BORDER);
 
 		// Sidebar pages.
@@ -908,13 +891,13 @@ public final class NoirMenuScreen extends Screen {
 		g.rect(contentX, y, contentRight, y + heroHeight, CARD_BG);
 		HudManager.outline(g, contentX, y, width, heroHeight, BORDER);
 		g.rect(contentX, y, contentX + 3, y + heroHeight, ACCENT);
-		drawLogoMark(g, contentX + 14, y + (heroHeight - 34) / 2, 34, ACCENT, DARK_TEXT);
+		Gfx.logoMark(g, contentX + 14, y + (heroHeight - 34) / 2, 34, ACCENT, DARK_TEXT);
 		int heroTextX = contentX + 58;
 		int heroTextWidth = Math.max(40, contentRight - heroTextX - 10);
 		int brandWidth = font.width("\u00a7d\u00a7lNOIR ");
 		g.text("\u00a7d\u00a7lNOIR \u00a7f\u00a7l" + trim("CLIENT", Math.max(24, heroTextWidth - brandWidth)),
 				heroTextX, y + 15, TEXT);
-		g.text(trim("v" + modVersion() + "  Fabric  /  Right Shift menu", heroTextWidth),
+		g.text(trim("v" + Compat.modVersion() + "  Fabric  /  Right Shift menu", heroTextWidth),
 				heroTextX, y + 28, MUTED);
 
 		if (!small) {
@@ -930,11 +913,18 @@ public final class NoirMenuScreen extends Screen {
 		if (y + 24 <= bottom) {
 			int gap = 8;
 			int buttonWidth = (width - gap) / 2;
-			boolean hudHover = mouseX >= contentX && mouseX <= contentX + buttonWidth
+			boolean canEdit = canEditHud();
+			boolean hudHover = canEdit && mouseX >= contentX && mouseX <= contentX + buttonWidth
 					&& mouseY >= y && mouseY <= y + 24;
-			g.rect(contentX, y, contentX + buttonWidth, y + 24, hudHover ? ACCENT_HOVER : ACCENT);
-			g.centered("Open HUD editor", contentX + buttonWidth / 2, y + 8, DARK_TEXT);
-			addHit(contentX, y, contentX + buttonWidth, y + 24, this::openHudEditor);
+			g.rect(contentX, y, contentX + buttonWidth, y + 24,
+					canEdit ? (hudHover ? ACCENT_HOVER : ACCENT) : 0xFF222236);
+			HudManager.outline(g, contentX, y, buttonWidth, 24, canEdit ? (hudHover ? ACCENT_HOVER : ACCENT) : BORDER);
+			g.centered(canEdit ? "Open HUD editor" : "HUD editor in game",
+					contentX + buttonWidth / 2, y + 8, canEdit ? DARK_TEXT : MUTED);
+
+			if (canEdit) {
+				addHit(contentX, y, contentX + buttonWidth, y + 24, this::openHudEditor);
+			}
 
 			int rightX = contentX + buttonWidth + gap;
 			boolean presetHover = mouseX >= rightX && mouseX <= rightX + buttonWidth
@@ -1164,6 +1154,17 @@ public final class NoirMenuScreen extends Screen {
 		}
 
 		if (module.hudEditor) {
+			if (!canEditHud()) {
+				int buttonWidth = 74;
+				int bx2 = x2 - 14;
+				int bx1 = bx2 - buttonWidth;
+				int by1 = y + (rowHeight - 22) / 2;
+				g.rect(bx1, by1, bx2, by1 + 22, 0xFF1E1E30);
+				HudManager.outline(g, bx1, by1, buttonWidth, 22, BORDER);
+				g.centered("In game only", (bx1 + bx2) / 2, by1 + 7, MUTED);
+				return;
+			}
+
 			int buttonWidth = 58;
 			int bx2 = x2 - 14;
 			int bx1 = bx2 - buttonWidth;
@@ -1392,7 +1393,15 @@ public final class NoirMenuScreen extends Screen {
 	// HUD editor
 	// ------------------------------------------------------------------
 
+	private boolean canEditHud() {
+		return minecraft != null && minecraft.player != null;
+	}
+
 	private void openHudEditor() {
+		if (!canEditHud()) {
+			return;
+		}
+
 		editingHud = true;
 		dragKey = null;
 
@@ -1429,7 +1438,7 @@ public final class NoirMenuScreen extends Screen {
 		g.rect(barX, barY, barX + barWidth, barY + barHeight, PANEL_BG);
 		HudManager.outline(g, barX, barY, barWidth, barHeight, BORDER);
 		g.rect(barX, barY, barX + barWidth, barY + 2, ACCENT);
-		drawLogoMark(g, barX + 12, barY + 12, 16, ACCENT, DARK_TEXT);
+		Gfx.logoMark(g, barX + 12, barY + 12, 16, ACCENT, DARK_TEXT);
 		g.text("\u00a7d\u00a7lHUD EDITOR", barX + 34, barY + 16, TEXT);
 
 		int doneWidth = 58;
@@ -1489,15 +1498,5 @@ public final class NoirMenuScreen extends Screen {
 		String cut = font.substrByWidth(text, Math.max(8, maxWidth - 8));
 //#endif
 		return cut + "...";
-	}
-
-	private static String modVersion() {
-		try {
-			return FabricLoader.getInstance().getModContainer("noir-client")
-					.map(container -> container.getMetadata().getVersion().getFriendlyString())
-					.orElse("dev");
-		} catch (Throwable ignored) {
-			return "dev";
-		}
 	}
 }

@@ -1,6 +1,7 @@
 package dev.noir.client;
 
 import com.mojang.blaze3d.platform.Window;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
@@ -47,5 +48,28 @@ final class Compat {
 //#else
 		client.setScreen(screen);
 //#endif
+	}
+
+	/** Version of the Noir mod, for menus. */
+	static String modVersion() {
+		try {
+			return FabricLoader.getInstance().getModContainer("noir-client")
+					.map(container -> container.getMetadata().getVersion().getFriendlyString())
+					.orElse("dev");
+		} catch (Throwable ignored) {
+			return "dev";
+		}
+	}
+
+	/** Loader and Minecraft version for the lobby footer, for example "Fabric 1.21.11". */
+	static String platformLabel() {
+		try {
+			String version = FabricLoader.getInstance().getModContainer("minecraft")
+					.map(container -> container.getMetadata().getVersion().getFriendlyString())
+					.orElse("");
+			return version.isEmpty() ? "Fabric" : "Fabric " + version;
+		} catch (Throwable ignored) {
+			return "Fabric";
+		}
 	}
 }
